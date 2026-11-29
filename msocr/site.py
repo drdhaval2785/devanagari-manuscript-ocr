@@ -314,9 +314,13 @@ def add_runtime(dist, site):
         for f in (js, wasm):
             shutil.copy2(dist / f, out / f)
         variants[v] = {"js": dict(file=js, **_entry(out / js)), "wasm": dict(file=wasm, **_entry(out / wasm))}
+    # its licence beside it: the npm package's LICENSE where it has one (onnxruntime-web 1.31.1 has none), else the MIT
+    # licence of ONNX Runtime, whose repository the package is built from
     lic = dist.parent / "LICENSE"
     if lic.exists():
         shutil.copy2(lic, out / "LICENSE")
+    else:
+        (out / "LICENSE").write_text(ORT_LICENSE, encoding="utf-8")
     rt = {"id": rid, "name": "onnxruntime-web", "version": RUNTIME_VERSION, "licence": pkg.get("license", "MIT"),
           "source": f"npm onnxruntime-web@{RUNTIME_VERSION}, files of dist/ unchanged", "variants": variants}
     (out / "runtime.json").write_text(json.dumps(rt, indent=1), encoding="utf-8")
@@ -377,6 +381,9 @@ Licences: the models' weights as LICENSE.md and each pack's manifest say (from 2
 recogniser and the language model CC BY-NC-SA 4.0, the word spacer CC BY-SA 4.0; earlier packs CC BY-SA 4.0 throughout);
 ONNX Runtime Web under MIT (runtime/*/LICENSE).
 """
+
+# ONNX Runtime's licence (github.com/microsoft/onnxruntime, LICENSE), for the runtime's folder
+ORT_LICENSE = "MIT License\n\nCopyright (c) Microsoft Corporation\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
 
 LICENSE_MD = """# Licences
 
