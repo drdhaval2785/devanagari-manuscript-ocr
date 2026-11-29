@@ -11,9 +11,11 @@ so the same stages run with PyTorch (torch_segmenter, torch_recogniser) or ONNX 
     lines(pbase, up, down, scale) -> [line]     baselines (simplified) and outlines in page px (tseg.vectorize)
     rows(lines, grey, layout) -> {box: [(baseline, outline)]}   rows and blocks (align, blocks)
     cut(page, baseline, outline) -> crop        the line image, straightened (linecut)
-    recogniser_input(crop) -> x                 grey, scaled to height 48 (PIL bilinear), ink high
-    recogniser(x) -> logits (T, classes)        the network
-    decode(logits, chars) -> text, confidence   greedy CTC
+    recogniser_input(crop, recipe) -> x         grey, scaled to height 48 (PIL bilinear), ink high; an adapted model's
+                                                recipe (its manifest's `prepare`) gives its own height and padding
+    recogniser(x) -> logits (T, classes)        the network (output_logits puts an adapted model's output so)
+    decode(logits, chars, how) -> text, confidence   greedy CTC; `how` (a manifest's `decode`) its blank and the
+                                                Unicode form its letters come in
     decode_lm(logits, chars, lm) -> text, confidence   prefix beam search with the language model (msocr/lm.py)
   run_page(page, layout, segmenter, recogniser, chars, lm=None) -> {box: [{"baseline", "outline", "text", "conf"}]}
     (with lm, a pack's language model as lm.load_dir gives it, every line is read with it)
@@ -71,27 +73,51 @@ def cut(page, baseline, outline):
     return linecut.cut_line(page, baseline, above, below)
 
 
-def recogniser_input(crop):
-    h = P["recogniser"]["height"]
+def recogniser_input(crop, recipe=None):
+    """The line image as the recogniser takes it. Manuscribe's own: grey, height 48, ink high. An adapted model's
+    recipe (its manifest's `prepare`) names the height it was trained at and the white it was padded with on each side
+    (kraken's 16 px); the resize is always PIL's bilinear, held to Manuscribe's JavaScript (kraken resizes with Lanczos:
+    on CATMuS test lines the difference costs 0.03-0.19 points of CER)."""
+    r = recipe or {}
+    h = r.get("height", P["recogniser"]["height"])
+    stride = r.get("stride", P["recogniser"]["stride"])
     im = Image.fromarray(crop).convert("L")
-    w = max(P["recogniser"]["stride"] * 2, round(im.size[0] * h / im.size[1]))
+    w = max(stride * 2, round(im.size[0] * h / im.size[1]))
     im = im.resize((w, h), Image.BILINEAR)
-    return (1.0 - np.asarray(im, dtype=np.float32) / 255.0)[None, None]
+    x = 1.0 - np.asarray(im, dtype=np.float32) / 255.0
+    pad = r.get("pad", 0)
+    if pad:
+        x = np.pad(x, ((0, 0), (pad, pad)))          # white: 0 once the ink is high
+    return x[None, None]
 
 
-def decode(logits, chars):
-    """Greedy CTC: the best class in every column, repeats and blanks (class 0) dropped; confidence = mean probability
-    of the classes kept, in percent."""
+def output_logits(y, how=None):
+    """A recogniser's output as (T, classes): Manuscribe's own give (1, T, C); kraken's (1, C, 1, T) (`layout` NC1T)."""
+    layout = (how or {}).get("layout", "NTC")
+    if layout == "NC1T":
+        return np.ascontiguousarray(y[0, :, 0, :].T)
+    return y[0]
+
+
+def decode(logits, chars, how=None):
+    """Greedy CTC: the best class in every column, repeats and blanks dropped (the blank is class 0, or the one `how`
+    names; the classes after it are the characters); confidence = mean probability of the classes kept, in percent.
+    A model whose letters come decomposed (`normal` NFD, as kraken's) is read in Manuscribe's composed form."""
+    import unicodedata
+    blank = (how or {}).get("blank", 0)
     z = logits - logits.max(axis=-1, keepdims=True)
     probs = np.exp(z) / np.exp(z).sum(axis=-1, keepdims=True)
     best, idx = probs.max(-1), probs.argmax(-1)
-    out, conf, prev = [], [], 0
+    out, conf, prev = [], [], blank
     for p, v in zip(best.tolist(), idx.tolist()):
-        if v != prev and v != 0:
-            out.append(chars[v - 1])
+        if v != prev and v != blank:
+            out.append(chars[v - 1 if v > blank else v])
             conf.append(p)
         prev = v
-    return "".join(out), 100 * (sum(conf) / len(conf) if conf else 0.0)
+    text = "".join(out)
+    if (how or {}).get("normal") == "NFD":
+        text = unicodedata.normalize("NFC", text)
+    return text, 100 * (sum(conf) / len(conf) if conf else 0.0)
 
 
 def decode_lm(logits, chars, lm):
@@ -105,7 +131,7 @@ def decode_lm(logits, chars, lm):
 
 # ---------------------------------------------------------------- a page
 
-def run_page(page, layout, segmenter, recogniser, chars, lm=None):
+def run_page(page, layout, segmenter, recogniser, chars, lm=None, recipe=None, how=None):
     g = grey(page)
     x, s, w = segmenter_input(g)
     pb, pu, pd = maps(segmenter(x)[0], w)
@@ -113,8 +139,8 @@ def run_page(page, layout, segmenter, recogniser, chars, lm=None):
     for box, rs in rows(lines(pb, pu, pd, s), g, layout).items():
         out[box] = []
         for baseline, outline in rs:
-            logits = recogniser(recogniser_input(cut(page, baseline, outline)))[0]
-            text, conf = decode_lm(logits, chars, lm) if lm else decode(logits, chars)
+            logits = output_logits(recogniser(recogniser_input(cut(page, baseline, outline), recipe)), how)
+            text, conf = decode_lm(logits, chars, lm) if lm else decode(logits, chars, how)
             out[box].append({"baseline": baseline, "outline": outline, "text": text, "conf": conf})
     return out
 

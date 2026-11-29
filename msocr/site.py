@@ -334,20 +334,27 @@ def write_index(site):
         m = json.loads(mf.read_text(encoding="utf-8"))
         files = [mod["bytes"] for mod in m["models"].values()] + [h["bytes"] for h in m["files"].values()]
         # "script": the language and script the pack reads (BCP 47), so that Manuscribe lists the packs for the
-        # manuscripts it is asked about without reading every manifest
+        # manuscripts it is asked about without reading every manifest; "origin": Manuscribe's own models, or an
+        # outside model adapted (msocr.adapt), whose `source` describes where it was published
+        run = lambda mod: mod.get("run") or (Path(mod["source"]).parent.name if isinstance(mod.get("source"), str) else "")
         packs.append({"id": m["pack"], "manifest": f"packs/{m['pack']}/manifest.json", "created": m["created"],
-                      "script": m.get("script", MODELS_SCRIPT),
-                      "pipeline_version": m["pipeline_version"], "spacer_version": m["spacer_version"],
+                      "script": m.get("script", MODELS_SCRIPT), "origin": m.get("origin", "manuscribe"),
+                      "pipeline_version": m["pipeline_version"], "spacer_version": m.get("spacer_version"),
                       "needs": m.get("needs", {}), "bytes": sum(files),
-                      "models": {k: Path(mod["source"]).parent.name for k, mod in m["models"].items()},
+                      "models": {k: run(mod) for k, mod in m["models"].items()},
                       "licence": _licences(m)})
     runtimes = {}
     for rf in sorted((site / "runtime").glob("*/runtime.json")):
         r = json.loads(rf.read_text(encoding="utf-8"))
         runtimes[r["id"]] = {"path": f"runtime/{r['id']}/", "version": r["version"], "licence": r["licence"], "variants": r["variants"]}
     packs.sort(key=lambda p: p["created"])
+    # `latest` stays Manuscribe's own newest Sanskrit pack, which a Manuscribe before 0.14.0 fetches without asking the
+    # script; `latest_by_script` names the newest pack of each language and script
+    own = [p for p in packs if p["origin"] == "manuscribe" and p["script"] == MODELS_SCRIPT]
+    by_script = {p["script"]: p["id"] for p in packs}
     idx = {"schema": 1, "updated": datetime.datetime.now().isoformat(timespec="seconds"), "software": {NAME: __version__, "repository": REPOSITORY},
-           "latest": packs[-1]["id"] if packs else None, "packs": packs, "runtimes": runtimes}
+           "latest": own[-1]["id"] if own else (packs[-1]["id"] if packs else None), "latest_by_script": by_script,
+           "packs": packs, "runtimes": runtimes}
     (site / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
     return idx
 
@@ -381,9 +388,15 @@ The packs are made by [devanagari-manuscript-ocr](@REPOSITORY@) (`python -m msoc
 `python -m msocr.site`); its reference pipeline in Python and Manuscribe's JavaScript are held to give the same output
 by stage fixtures. Made with devanagari-manuscript-ocr @VERSION@, for Manuscribe @VERSION@.
 
+Packs for other scripts are outside models adapted for Manuscribe (`origin` "adapted" in the index; `python -m
+msocr.adapt`): a model someone else made and published, converted to ONNX where it was not, and read as its makers
+prepared their lines (the recogniser's `prepare` and `decode` in the manifest). Each keeps its source's licence, and its
+manifest names the source, its makers and where it was published; `index.json` gives each pack's language and script,
+and `latest_by_script` the newest of each.
+
 Licences: the models' weights as LICENSE.md and each pack's manifest say (from 27 November 2026 the segmenter, the
-recogniser and the language model CC BY-NC-SA 4.0, the word spacer CC BY-SA 4.0; earlier packs CC BY-SA 4.0 throughout);
-ONNX Runtime Web under MIT (runtime/*/LICENSE).
+recogniser and the language model CC BY-NC-SA 4.0, the word spacer CC BY-SA 4.0; earlier packs CC BY-SA 4.0 throughout;
+an adapted model its source's licence); ONNX Runtime Web under MIT (runtime/*/LICENSE).
 """
 
 # ONNX Runtime's licence (github.com/microsoft/onnxruntime, LICENSE), for the runtime's folder
@@ -404,9 +417,19 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   and Ambuda (CC0) through Pramāṇa's open release.
 - Packs made before that date (pack-20261124-p1-s1, pack-20261124b-p1-s1, pack-20261126-p2-s1): every model under
   CC BY-SA 4.0, as they were published.
+- Adapted packs (`adapted-…`): the outside model keeps the licence its makers published it under, which its manifest
+  states with its source, its makers and where it was published (for example adapted-catmus-medieval-1.6.0: CATMuS
+  Medieval 1.6.0, CC BY 4.0, https://doi.org/10.5281/zenodo.15030337, converted from kraken to ONNX); the segmenter
+  and the parameters lent to it by Manuscribe's own pack keep theirs.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """
+
+
+def write_docs(site):
+    """the site's README.md and LICENSE.md"""
+    (site / "README.md").write_text(README.replace("@VERSION@", __version__).replace("@REPOSITORY@", REPOSITORY), encoding="utf-8")
+    (site / "LICENSE.md").write_text(LICENSE_MD, encoding="utf-8")
 
 
 def main():
@@ -428,8 +451,7 @@ def main():
         print(f"[site] contribute.json: inbox {c['inbox']}, key {c['key']['id']}, wordings {', '.join(c['wordings'])}")
     else:
         print(f"[site] no contribute.json: no key at {seal.KEY} (python -m msocr.seal keygen)")
-    (site / "README.md").write_text(README.replace("@VERSION@", __version__).replace("@REPOSITORY@", REPOSITORY), encoding="utf-8")
-    (site / "LICENSE.md").write_text(LICENSE_MD, encoding="utf-8")
+    write_docs(site)
     (site / ".nojekyll").write_text("", encoding="utf-8")
     total = sum(f.stat().st_size for f in site.rglob("*") if f.is_file())
     print(f"[site] {site}: pack {m['pack']} added; {len(idx['packs'])} pack(s), runtime {rt['id']}; {total / 1e6:.1f} MB in all")
