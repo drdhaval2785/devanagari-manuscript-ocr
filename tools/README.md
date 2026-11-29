@@ -22,7 +22,7 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 | `js_sweep/sweep.py`, `js_sweep/server.js` | The JavaScript row and block finders (Manuscribe's `app/js/recogrows.js`) against the reference on every segmented text page: 2026-11-24, 3,497 pages (Kraken's lines) and 71 (the U-Net's), all exact. Run before every release and after any change to `align.py`, `blocks.py` or `recogrows.js` (about 25 min; results in `data/benchmarks/js_sweep/`) |
 | `experiments/align_commentary_v7c.py` | A version of `msocr/align.py` with the stem/pen/density commentary rule (2026-11-24); set aside because it changed 7 of 155 pages the review had passed. Kept for its `_hand` (row-own ink threshold that counts red ink, smooth stem length) |
 
-`../backups/code/` keeps earlier versions of the pipeline's code (the project is not under version control).
+`../backups/code/` keeps earlier versions of the pipeline's code, from before the project was under version control.
 
 ## experiments/lm — reading with a language model (2026-11-25)
 

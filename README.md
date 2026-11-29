@@ -14,16 +14,24 @@ learns from CC BY-SA texts); packs made before then are CC BY-SA 4.0 throughout.
 
 ## Current state
 
-- A line recogniser trained on one manuscript (`LDII_85885`) from its TEI transcription: run3,
-  1.70% character error rate on test pages it never saw. Kraken finds the lines on a page; our own
-  PyTorch model reads them.
+- The recogniser the packs ship is pool4b (0.13.4): one recogniser pooled over the hands of 37 manuscripts, each given
+  the same share of every pass (pool4 continued), nineteen of them RTJ manuscripts whose Muktabodha e-texts the
+  MIDF/eGangotri dataset matched to their scans: 3.08 % of characters wrong on average over their held-out pages
+  (pool3b, 18 hands: 5.89 %). It is the default of predict, pagediff, update and export_onnx, and is in
+  pack-20261128-p2-s1 and pack-20261128b-p2-s1 (the latter with the language model's lexica text corrected). Our own
+  U-Net finds the lines on a page (`tseg1`, the default of `segment` since 2026-11-24; Kraken with `--kraken`), our
+  own PyTorch model reads them, and a character language model of Sanskrit (`msocr.lm`) helps it choose between
+  letters.
+- The first recogniser was trained on one manuscript (`LDII_85885`) from its TEI transcription: run3,
+  1.70% character error rate on test pages it never saw, its lines found by Kraken.
 - `LDII_19634` read in full with a model fine-tuned on corrected pages of its hand (ft3, about 1%);
   its TEI file is being corrected page by page with `update`.
 - Every page of the 19 linear manuscripts in the corpus is segmented and row-checked, ready to be
-  read and fine-tuned on; the tripatha, panchapatha and special ones are not yet ([LAYOUTS.md](LAYOUTS.md)).
+  read and fine-tuned on; the tripatha, panchapatha and special ones are not yet (`LAYOUTS.md`, written by
+  `msocr.layouts`, lists them; it stays on this computer, as reports on particular manuscripts do).
 - Five corrected pages each of eight more hands (LDII_9851, 45364, 82668, 1806, 4278, 82320, 6487, 80136).
-- pool2 (0.13.2): one recogniser pooled over all ten hands, each given the same share of every pass, the default of
-  predict, pagediff, update and the packs: 3.80 % of characters wrong on the held-out last page of each manuscript,
+- pool2 (0.13.2): one recogniser pooled over all ten hands, each given the same share of every pass, the packs'
+  recogniser until pool3b: 3.80 % of characters wrong on the held-out last page of each manuscript,
   2.85 % read with the language model (pool1, six hands: 5.11 % and 4.11 % on the same pages).
 
 ## Setup
@@ -129,7 +137,7 @@ recogniser's own probability of it at the column it aligns to.
     .venv/bin/python -m msocr.lm build                    -> data/lm/<today>/ (lexica.bin.gz, own.bin.gz, lm.json); a minute
     .venv/bin/python -m msocr.lm show                     what the newest build holds
     .venv/bin/python -m msocr.lm odds अमृत असृत            which the model prefers, and by how much
-    .venv/bin/python -m msocr.predict LDII_45364 --start 1 --pages 20 [--model data/pool/models/pool2/best.pt] [--lm none]
+    .venv/bin/python -m msocr.predict LDII_45364 --start 1 --pages 20 [--model data/pool/models/pool4b/best.pt] [--lm none]
 
 The newest build under `data/lm/` is used unless `--lm <build>` names another or `--lm none` reads greedily;
 `export_onnx` puts the build's two files in the pack (`manifest.lm`), `msocr.site` carries them to the site and the
@@ -274,7 +282,7 @@ where a model goes wrong on a hand, and where the truth itself may need a second
 | pages | One or more: a PDF page number (1 is the PDF's first page; the page images in name order are the PDF's pages one by one, and the PDF's page count is checked against them), a folio and side (`66_1`), or an image name (`009851_00066_1`) |
 | `--gt` | The page's ground truth in the format of `corrected/` (one line per manuscript line; a `;box{top}` marker before each block of a tripāṭha or pañcapāṭha page). Once per page, in the pages' order. Default `data/<ms>/corrected/<page>.txt` |
 | `--seg` | The segmentation the rows are cut from: `seg_torch` (the U-Net's, the default) or `seg` (Kraken's). A page not yet segmented so is segmented first |
-| `--model` | The recogniser: a `best.pt`, its folder, or a run's name (`pool2`, `ft6`; `LDII_19634/ft6` when several manuscripts have a run of that name). Default predict's, pool2 |
+| `--model` | The recogniser: a `best.pt`, its folder, or a run's name (`pool2`, `ft6`; `LDII_19634/ft6` when several manuscripts have a run of that name). Default predict's, pool4b |
 | `--compare` | Optional, repeatable: another reading of every row, shown greyed under the model's (each with its own mistakes marked, a checkbox hides it) and scored alongside. `greedy` is the model itself without the language model: the model's reading is then underlined wherever the language model changed the greedy one, green where it mended the akṣara, red where it worsened it, grey where it changed it and it stayed wrong, and each page's card counts them. A recogniser (`LDII_19634/ft6`) is read greedily; with `+lm` it is read with the language model |
 | `--widen` | Optional: each row cut this fraction of a line pitch further at both ends than predict cuts it (`0.25`: a quarter pitch, across the rule in the margin that predict stops short of), to see the letters squeezed against a margin; the file is named `..._wide0.25.html`. The recognisers learnt rows cut short of the rule and may read it as a vowel sign or a daṇḍa (`tools/experiments/margins/`) |
 | `--out`, `--open` | Where to write (default `data/<ms>/pagediff/<page>_<model>.html`); open it in the browser when written |
@@ -333,7 +341,7 @@ manuscript is prepared in advance and how the segmentation is checked before any
 | Command | What it does |
 |---|---|
 | `.venv/bin/python -m msocr.segment LDII_45364 LDII_9851 ...` | Finds the text lines on every page with our U-Net (`data/<ms>/seg_torch/`, the default since 2026-11-24; see below), 0.13 s a page, under a minute for a 300-page manuscript; `--kraken` runs Kraken instead (`data/<ms>/seg/`, four pages per process on the Mac GPU, about 4 s a page, some 20 min for 300 pages), which `align` and the U-Net's own training need. Pages already done are skipped |
-| `.venv/bin/python -m msocr.layouts` | Prints the table of manuscripts and rewrites [LAYOUTS.md](LAYOUTS.md) from `data/layouts.csv` (the layout of each manuscript, judged by eye, and a note) with live counts: pages, segmented pages, rows found |
+| `.venv/bin/python -m msocr.layouts` | Prints the table of manuscripts and rewrites `LAYOUTS.md` (kept out of the repository) from `data/layouts.csv` (the layout of each manuscript, judged by eye, and a note) with live counts: pages, segmented pages, rows found |
 | `.venv/bin/python -m msocr.rowcheck LDII_45364 ...` | Runs the row finder over every segmented page, before any page is read, and writes `data/<ms>/rowcheck.txt`: rows found per page, the manuscript's usual count, and the pages with no rows or with unevenly spaced ones (a gap where a line was missed, or a note squeezed in). Its summary is the "rows found" column of LAYOUTS.md |
 | `.venv/bin/python -m msocr.show LDII_45364` | Draws the segmentation on every page image (`data/<ms>/show/<page>.jpg`) and binds the pictures into `data/<ms>/show/LDII_45364.pdf`, one page per sheet in page order. About 0.3 s and 0.4 MB per page. `--no-pdf` for the pictures only |
 | `.venv/bin/python -m msocr.show LDII_45364 2_1 7_2` | The same for the named pages only (page ids as in the TEI, or image file names) |
