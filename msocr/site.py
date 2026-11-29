@@ -328,11 +328,15 @@ def add_runtime(dist, site):
 
 
 def write_index(site):
+    from .contributions import MODELS_SCRIPT
     packs = []
     for mf in sorted((site / "packs").glob("*/manifest.json")):
         m = json.loads(mf.read_text(encoding="utf-8"))
         files = [mod["bytes"] for mod in m["models"].values()] + [h["bytes"] for h in m["files"].values()]
+        # "script": the language and script the pack reads (BCP 47), so that Manuscribe lists the packs for the
+        # manuscripts it is asked about without reading every manifest
         packs.append({"id": m["pack"], "manifest": f"packs/{m['pack']}/manifest.json", "created": m["created"],
+                      "script": m.get("script", MODELS_SCRIPT),
                       "pipeline_version": m["pipeline_version"], "spacer_version": m["spacer_version"],
                       "needs": m.get("needs", {}), "bytes": sum(files),
                       "models": {k: Path(mod["source"]).parent.name for k, mod in m["models"].items()},

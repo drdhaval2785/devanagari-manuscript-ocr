@@ -2,8 +2,11 @@
 sides whose drawn blocks each hold as many lines of text as their editor gave them ("Contribute corrected lines", in the
 Manuscript tab, once its editor has said yes; sides only on a consent wording that gives them, SIDES), registered here
 before anything may be trained on them. Every package states the manuscript's language and script (a tag as sa-Deva),
-and everything is kept apart by it: the models here (MODELS_SCRIPT) learn from their own language and script only, and
-another's contributions are kept for a model of their own and touch nothing here.
+and each model learns from what is of its kind (consent wording 5): the segmenter and the recogniser from the
+manuscripts of their script, whatever their language (the Devanagari models here, MODELS_SCRIPT, from Sanskrit, Hindi
+or Marathi in Devanagari); the language model from the texts of its language, whatever their script, each converted
+first into the script its texts are kept in (convert: Sanskrit in Śāradā or in IAST into Devanagari). Packages of
+another script and another language are kept for models of their own, and touch nothing here.
 
 They come by GitHub: Manuscribe seals the lines to the maintainer's key (msocr.seal) and the contributor attaches the
 file to an issue in the inbox repository (manuscribe-contributions), whose workflow checks the package, keeps it as an
@@ -40,9 +43,13 @@ too (msocr.sidequality): the image and the blocks, and the U-Net's rows in every
 gave; a side whose counts are borne out gets its target, the others are kept and not used.
 
     allowed(script) -> [{manuscript, png, text, id, folio, release}]    the lines a recogniser of `script` may learn
-                 from: registered, approved, not withdrawn, of that language and script, of a package checked ok or
+                 from: registered, approved, not withdrawn, of that script (any language), of a package checked ok or
                  accepted, each line usable; text as the recogniser learns it
     allowed_sides(script) -> [{manuscript, image, target, id, folio, release}]    the sides a segmenter may learn from
+    allowed_texts(script) -> [{manuscript, text, id}]    the texts a language model of `script` may learn from: of its
+                 language (any script), given on a wording that lets the language model learn (LM), converted into its
+                 script. A package of the language in another script is checked on its texts alone ("text-only", its
+                 images serving no model here), and is used only once the maintainer has accepted it
 
 `recognizer pool` trains on allowed() alongside the developer's own manuscripts (each contributed manuscript a source of
 its own, its last folio sides held out for scoring), and `tseg train` on allowed_sides() beside Kraken's reviewed pages;
@@ -67,14 +74,78 @@ ROOT = DATA / "contributions"
 REGISTER = ROOT / "register.tsv"
 FIELDS = ["id", "manuscript", "script", "lines", "sides", "wording", "consent_date", "added", "state", "note", "issue", "contributor",
           "release", "quality", "usable", "usable_sides"]
-APPROVED = {"4"}        # consent wordings approved by the maintainer (Manuscribe's recogview.js, CONSENT.version); 1 and 2
+APPROVED = {"5"}        # consent wordings approved by the maintainer (Manuscribe's recogview.js, CONSENT.version); 1 and 2
                         # named CC BY-SA 4.0 for the models, which since 2026-11-27 are CC BY-NC-SA 4.0; 3 said the lines
-                        # train the segmenter and the recogniser only. No package was given on any of them, and none is taken
-SIDES = {"4"}           # ... of which those that give whole folio sides, not lines only
-LM = {"4"}              # ... of which those whose texts the language model may learn from, and keep counts of their short
-                        # runs of letters in the packs it is published in (wording 4 says so)
+                        # train the segmenter and the recogniser only; 4 kept each manuscript to the models of its own
+                        # language and script, where 5 (2026-11-29) lets the segmenter and the recogniser learn from every
+                        # manuscript of their script and the language model from every text of its language, converted.
+                        # No package was given on any of 1 to 4, and none is taken
+SIDES = {"5"}           # ... of which those that give whole folio sides, not lines only
+LM = {"5"}              # ... of which those whose texts the language model may learn from, and keep counts of their short
+                        # runs of letters in the packs it is published in
 TAG = __import__("re").compile(r"^[a-z]{2,3}-[A-Z][a-z]{3}$")       # a manuscript's language and script, as sa-Deva
-MODELS_SCRIPT = "sa-Deva"   # the language and script of the models trained here: only their data trains them
+MODELS_SCRIPT = "sa-Deva"   # the language and script of the models trained here: the segmenter and the recogniser
+                            # learn from its script (Deva), the language model from its language (sa)
+
+
+def script_of(tag):
+    """'Deva' for 'sa-Deva'; '' for anything that is not a language-Script tag"""
+    return tag.split("-")[1] if TAG.match(str(tag or "")) else ""
+
+
+def language_of(tag):
+    """'sa' for 'sa-Deva'; ''"""
+    return tag.split("-")[0] if TAG.match(str(tag or "")) else ""
+
+
+# The Brahmic scripts whose letters answer one to one by their Unicode names (SHARADA LETTER KA, DEVANAGARI LETTER KA;
+# SHARADA VOWEL SIGN I, DEVANAGARI VOWEL SIGN I): a text in one is put into another letter by letter. Not Tamil (one
+# letter there stands for ka, kha, ga and gha), nor Tibetan (its letters stack).
+BRAHMIC = {"Deva": "DEVANAGARI", "Beng": "BENGALI", "Guru": "GURMUKHI", "Gujr": "GUJARATI", "Orya": "ORIYA", "Telu": "TELUGU",
+           "Knda": "KANNADA", "Mlym": "MALAYALAM", "Sinh": "SINHALA", "Shrd": "SHARADA", "Gran": "GRANTHA", "Newa": "NEWA",
+           "Sidd": "SIDDHAM", "Nand": "NANDINAGARI", "Tirh": "TIRHUTA", "Modi": "MODI", "Takr": "TAKRI", "Brah": "BRAHMI",
+           "Bhks": "BHAIKSUKI"}
+_BY_NAME = {v: k for k, v in BRAHMIC.items()}
+
+
+def text_script(text):
+    """the script most of a text's letters are in, as an ISO 15924 code ('Latn' for IAST); '?' for a script that is
+    neither Latin nor in BRAHMIC (Tamil, Greek…); '' for a text without letters"""
+    import unicodedata
+    n = {}
+    for ch in text or "":
+        if unicodedata.category(ch)[0] not in "LM" or unicodedata.name(ch, "").startswith("COMBINING"):
+            continue
+        head = unicodedata.name(ch, "").split(" ")[0]
+        code = "Latn" if head == "LATIN" else _BY_NAME.get(head, "?")
+        n[code] = n.get(code, 0) + 1
+    return max(n, key=n.get) if n else ""
+
+
+def convert(text, script):
+    """a text put into `script`: from another Brahmic script letter by letter (BRAHMIC), from IAST into Devanagari
+    word by word (msocr.lm); None where a letter has no counterpart, or the two scripts no way between them"""
+    import unicodedata
+    src = text_script(text)
+    if not src or src == script:
+        return text
+    if src == "Latn" and script == "Deva":
+        from .lm import iast_to_slp, slp_to_deva
+        words = [iast_to_slp(w) for w in unicodedata.normalize("NFC", text).lower().split()]
+        return None if any(w is None for w in words) else " ".join(slp_to_deva(w) for w in words)
+    if src not in BRAHMIC or script not in BRAHMIC:
+        return None
+    a, b, out = BRAHMIC[src] + " ", BRAHMIC[script] + " ", []
+    for ch in text:
+        name = unicodedata.name(ch, "")
+        if not name.startswith(a):
+            out.append(ch)          # a space, a mark shared by the scripts (the Devanagari daṇḍa of Bengali), a digit
+            continue
+        try:
+            out.append(unicodedata.lookup(b + name[len(a):]))
+        except KeyError:
+            return None
+    return "".join(out)
 INBOX = "drdhaval2785/manuscribe-contributions"
 
 
@@ -247,9 +318,10 @@ def _check_sides(r, d, about, seen):
 
 def quality(verbose=True):
     """check every registered package (msocr.linequality for its lines, msocr.sidequality for its folio sides), in the
-    order they came: quality.json in each package's folder, and the verdict and what is usable in the register. Only a
-    package of the language and script the models here are for (MODELS_SCRIPT) is checked and can be used; another's
-    is kept for a model of its own, and touches nothing here."""
+    order they came: quality.json in each package's folder, and the verdict and what is usable in the register. A package
+    of the script of the models here (MODELS_SCRIPT), in any language, is checked whole; one of their language in another
+    script on its texts alone, converted into their script, for the language model ("text-only"); another's is kept
+    for a model of its own, and touches nothing here."""
     from . import linequality as LQ
     rows = _rows()
     seen = {}
@@ -258,7 +330,28 @@ def quality(verbose=True):
             continue
         d = ROOT / r["id"]
         about = json.loads((d / "contribution.json").read_text(encoding="utf-8"))
-        if r.get("script") != MODELS_SCRIPT:
+        if script_of(r.get("script")) != script_of(MODELS_SCRIPT) and language_of(r.get("script")) == language_of(MODELS_SCRIPT):
+            # its images serve no model here; its texts, converted, may teach the language model, once the maintainer has
+            # looked at them (no recogniser here reads its images, to bear its texts out)
+            lines = []
+            for l in about["lines"]:
+                rec = {"image": l["image"], "folio": l.get("folio", ""), "block": l.get("block", ""), "reasons": []}
+                t0 = convert(l.get("text", ""), script_of(MODELS_SCRIPT))
+                t, why = LQ.check_text(t0) if t0 is not None else ("", [f"text: not to be put into {script_of(MODELS_SCRIPT)}"])
+                rec["reasons"] += why
+                rec.update(text=t, usable=not rec["reasons"])
+                lines.append(rec)
+            accepted = r.get("quality") == "accepted"
+            n = sum(x["usable"] for x in lines)
+            out = {"checked": datetime.datetime.now().isoformat(timespec="seconds"), "verdict": "accepted" if accepted else "text-only",
+                   "reasons": [f"{r.get('script')}: its images serve no model here; its texts, put into {script_of(MODELS_SCRIPT)}, may teach the language model once accepted"],
+                   "summary": {"lines": len(lines), "usable": n, "sides": 0, "sides_usable": 0}, "lines": lines, "sides": []}
+            (d / "quality.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+            r["quality"], r["usable"], r["usable_sides"] = out["verdict"], n if accepted else 0, 0
+            if verbose:
+                print(f"[quality] {r['id']} {r['manuscript']!r} ({r.get('script')}): {out['verdict']}; {n} of {len(lines)} texts usable by the language model" + ("" if accepted else " once accepted"))
+            continue
+        if script_of(r.get("script")) != script_of(MODELS_SCRIPT):
             out = {"checked": datetime.datetime.now().isoformat(timespec="seconds"), "verdict": "other-script",
                    "reasons": [f"{r.get('script') or 'no language and script stated'}: no model here is for it, so nothing here uses it"]}
             (d / "quality.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -391,12 +484,13 @@ def sync(inbox=INBOX):
 
 
 def allowed(script=MODELS_SCRIPT, wordings=None):
-    """the lines a recogniser of `script` may learn from; wordings: only those given on these (LM: the language model's)"""
+    """the lines a recogniser of `script` may learn from, those of manuscripts in its script, whatever their language;
+    wordings: only those given on these"""
     out = []
     for r in _rows():
         if (r["state"] != "registered" or r["wording"] not in APPROVED or r.get("quality") not in ("ok", "accepted")
                 or (wordings is not None and r["wording"] not in wordings)
-                or r.get("script") != script):
+                or script_of(r.get("script")) != script_of(script)):
             continue
         q = json.loads((ROOT / r["id"] / "quality.json").read_text(encoding="utf-8"))
         for l in q["lines"]:
@@ -412,13 +506,30 @@ def allowed_sides(script=MODELS_SCRIPT):
     out = []
     for r in _rows():
         if (r["state"] != "registered" or r["wording"] not in SIDES or r.get("quality") not in ("ok", "accepted")
-                or r.get("script") != script):
+                or script_of(r.get("script")) != script_of(script)):
             continue
         q = json.loads((ROOT / r["id"] / "quality.json").read_text(encoding="utf-8"))
         for x in q.get("sides") or []:
             if x.get("usable") and (ROOT / r["id"] / x["target"]).exists():
                 out.append({"manuscript": r["manuscript"], "image": ROOT / r["id"] / x["image"], "target": ROOT / r["id"] / x["target"],
                             "id": r["id"], "folio": x["folio"], "release": r.get("release", "")})
+    return out
+
+
+def allowed_texts(script=MODELS_SCRIPT):
+    """the texts a language model of `script` may learn from: those of its language, whatever their script, given on a
+    wording that lets the language model learn (LM), checked ok or accepted, each usable line put into its script
+    -> [{manuscript, text, id}]"""
+    out = []
+    for r in _rows():
+        if (r["state"] != "registered" or r["wording"] not in APPROVED or r["wording"] not in LM
+                or r.get("quality") not in ("ok", "accepted") or language_of(r.get("script")) != language_of(script)):
+            continue
+        q = json.loads((ROOT / r["id"] / "quality.json").read_text(encoding="utf-8"))
+        for l in q["lines"]:
+            t = convert(l.get("text", ""), script_of(script)) if l.get("usable") else None
+            if t:
+                out.append({"manuscript": r["manuscript"], "text": t, "id": r["id"]})
     return out
 
 
