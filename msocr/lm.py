@@ -171,9 +171,10 @@ def own_lines(holdout=1, seg=SEG):
             lines += ls
             sources.append({"manuscript": d.name, "kind": "corrected", "lines": len(ls)})
     try:
-        from .contributions import allowed
+        # only lines given on a consent that lets the language model learn from their text (contributions.LM)
+        from .contributions import LM, allowed
         by = {}
-        for l in allowed():
+        for l in allowed(wordings=LM):
             by.setdefault(l["manuscript"], []).append(l["text"].replace(" ", ""))
         for ms, ls in sorted(by.items()):
             lines += ls

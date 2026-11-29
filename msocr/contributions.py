@@ -67,10 +67,12 @@ ROOT = DATA / "contributions"
 REGISTER = ROOT / "register.tsv"
 FIELDS = ["id", "manuscript", "script", "lines", "sides", "wording", "consent_date", "added", "state", "note", "issue", "contributor",
           "release", "quality", "usable", "usable_sides"]
-APPROVED = {"3"}        # consent wordings approved by the maintainer (Manuscribe's recogview.js, CONSENT.version); 1 and 2
-                        # named CC BY-SA 4.0 for the models, which since 2026-11-27 are CC BY-NC-SA 4.0: no package was
-                        # given on them, and none is taken
-SIDES = {"3"}           # ... of which those that give whole folio sides, not lines only
+APPROVED = {"4"}        # consent wordings approved by the maintainer (Manuscribe's recogview.js, CONSENT.version); 1 and 2
+                        # named CC BY-SA 4.0 for the models, which since 2026-11-27 are CC BY-NC-SA 4.0; 3 said the lines
+                        # train the segmenter and the recogniser only. No package was given on any of them, and none is taken
+SIDES = {"4"}           # ... of which those that give whole folio sides, not lines only
+LM = {"4"}              # ... of which those whose texts the language model may learn from, and keep counts of their short
+                        # runs of letters in the packs it is published in (wording 4 says so)
 TAG = __import__("re").compile(r"^[a-z]{2,3}-[A-Z][a-z]{3}$")       # a manuscript's language and script, as sa-Deva
 MODELS_SCRIPT = "sa-Deva"   # the language and script of the models trained here: only their data trains them
 INBOX = "drdhaval2785/manuscribe-contributions"
@@ -388,11 +390,12 @@ def sync(inbox=INBOX):
           f"{len(allowed())} line(s) training may use")
 
 
-def allowed(script=MODELS_SCRIPT):
-    """the lines a recogniser of `script` may learn from"""
+def allowed(script=MODELS_SCRIPT, wordings=None):
+    """the lines a recogniser of `script` may learn from; wordings: only those given on these (LM: the language model's)"""
     out = []
     for r in _rows():
         if (r["state"] != "registered" or r["wording"] not in APPROVED or r.get("quality") not in ("ok", "accepted")
+                or (wordings is not None and r["wording"] not in wordings)
                 or r.get("script") != script):
             continue
         q = json.loads((ROOT / r["id"] / "quality.json").read_text(encoding="utf-8"))

@@ -256,7 +256,7 @@ def _card_md(m):
         lines += ["", "A contribution withdrawn later is left out of models trained after its withdrawal; this model, trained "
                   "while its consent stood, remains as it is.", ""]
     elif not seg.get("contributions"):
-        lines += ["No contributed data: the segmenter and the recogniser learned from the developer's own manuscripts only.", ""]
+        lines += ["No contributed data: none of these models learned from lines contributed from Manuscribe.", ""]
     lines += [f"Language and script: {m.get('script', 'sa-Deva')} only. Lines and pages of another language or script are never "
               "mixed into these models' training.", ""]
     return "\n".join(lines)
