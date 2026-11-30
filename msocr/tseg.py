@@ -242,8 +242,9 @@ def page_list(quality=True, contributions=False):
 
 
 def load_page(img_path, height=IMG_H):
-    """The page in grey, ink high (0..1), scaled to `height` -> (array, scale)."""
-    with Image.open(img_path) as im:
+    """The page in grey, ink high (0..1), scaled to `height` -> (array, scale). img_path: a file, or an image already
+    open."""
+    with (Image.open(img_path) if not isinstance(img_path, Image.Image) else img_path.copy()) as im:
         g = im.convert("L")
         s = height / g.height
         g = g.resize((max(16, round(g.width * s)), height), Image.BILINEAR)
@@ -295,8 +296,8 @@ def targets(seg, size, s):
 
 
 class Pages(torch.utils.data.Dataset):
-    def __init__(self, items, train=True):
-        self.items, self.train = items, train
+    def __init__(self, items, train=True, height=IMG_H):
+        self.items, self.train, self.height = items, train, height
 
     def __len__(self):
         return len(self.items)
@@ -304,20 +305,21 @@ class Pages(torch.utils.data.Dataset):
     def __getitem__(self, i):
         ms, stem, img, js = self.items[i]
         rng = random.Random() if self.train else random.Random(i)
-        h = IMG_H
+        H = self.height
+        h = H
         if self.train:                           # a little scale jitter: the page drawn 85-115% as high
-            h = int(IMG_H * rng.uniform(0.85, 1.15)) // 2 * 2
+            h = int(H * rng.uniform(0.85, 1.15)) // 2 * 2
         x, s = load_page(img, h)
         b, up, down, m = targets(json.load(open(js)), (x.shape[1], x.shape[0]), s)
         tgt = np.stack([b.astype(np.float32), up, down, m.astype(np.float32)])
         # to the network's height: crop or pad the jittered page vertically
-        if h > IMG_H:
-            t0 = rng.randrange(0, h - IMG_H + 1)
-            x, tgt = x[t0:t0 + IMG_H], tgt[:, t0:t0 + IMG_H]
-        elif h < IMG_H:
-            t0 = rng.randrange(0, IMG_H - h + 1) if self.train else 0
-            x = np.pad(x, ((t0, IMG_H - h - t0), (0, 0)))
-            tgt = np.pad(tgt, ((0, 0), (t0, IMG_H - h - t0), (0, 0)))
+        if h > H:
+            t0 = rng.randrange(0, h - H + 1)
+            x, tgt = x[t0:t0 + H], tgt[:, t0:t0 + H]
+        elif h < H:
+            t0 = rng.randrange(0, H - h + 1) if self.train else 0
+            x = np.pad(x, ((t0, H - h - t0), (0, 0)))
+            tgt = np.pad(tgt, ((0, 0), (t0, H - h - t0), (0, 0)))
         W = CROP_W
         if x.shape[1] < W:
             x = np.pad(x, ((0, 0), (0, W - x.shape[1])))
@@ -345,9 +347,10 @@ def _loss(logits, tgt):
 # ---------------------------------------------------------------- from maps to lines
 
 @torch.no_grad()
-def predict_maps(net, img_path, dev):
-    """-> (baseline probability, up, down (network px), scale) at the network's resolution."""
-    x, s = load_page(img_path)
+def predict_maps(net, img_path, dev, height=IMG_H):
+    """-> (baseline probability, up, down (network px), scale) at the network's resolution (the page `height` px
+    high: IMG_H, or a script's own, as a pack's pipeline.json may give it)."""
+    x, s = load_page(img_path, height)
     h, w = x.shape
     W = math.ceil(w / _P["segmenter"]["pad_to"]) * _P["segmenter"]["pad_to"]
     t = torch.from_numpy(np.pad(x, ((0, 0), (0, W - w))))[None, None].to(dev)
@@ -356,12 +359,20 @@ def predict_maps(net, img_path, dev):
 
 
 def _smooth(v, k=9):
+    """the mean of k values about each, the ends held: each term times 1/k, added in order from the leftmost, as
+    Manuscribe's JavaScript adds them (recogvector.js smooth). np.convolve adds them through BLAS in an order of its own,
+    which can differ in the last bit; where the mean is a half (a baseline over two rows of pixels), that turns which row
+    a line's reach is read from, and at a pack's scale of 0.4 (the Latin pack: 960 of 2,400 px) moved its outline 2-4 px."""
     if len(v) < 3:
         return np.asarray(v, dtype=float)
     k = min(k, len(v) if len(v) % 2 else len(v) - 1)
     pad = k // 2
     vp = np.pad(np.asarray(v, dtype=float), pad, mode="edge")
-    return np.convolve(vp, np.ones(k) / k, mode="valid")
+    n, w = len(v), 1 / k
+    out = np.zeros(n)
+    for j in range(k):
+        out = out + vp[j:j + n] * w
+    return out
 
 
 SIMPLIFY = _P["segmenter"]["simplify"]     # page px: a baseline keeps only the points needed to stay this close to the network's line
@@ -540,12 +551,21 @@ def agreement(pred_lines, ref_lines, tol):
 
 # ---------------------------------------------------------------- training
 
-def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True):
+def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True, script=None, init=None, height=IMG_H):
+    """script: train on the pages of another script that people drew the lines of (msocr.pagegt: its train, val and
+    test sets, by manuscript) instead of Kraken's segmentation of the Devanagari manuscripts; init: start from a
+    trained model's weights (tseg1's: what it learned of lines in general carries over); height: the page's height
+    for the network (a script's own: its pack's pipeline.json says it to Manuscribe)"""
     torch.manual_seed(SEED)
     random.seed(SEED)
     dev = device()
-    ensure_rowchecks()
-    pages = page_list(contributions=contributions)
+    if script:
+        from . import pagegt
+        pages = dict(pagegt.pages(script), flagged=[])
+        contributions = False
+    else:
+        ensure_rowchecks()
+        pages = page_list(contributions=contributions)
     contributed = {}
     for ms, stem, img, js in pages["train"] + pages["val"]:
         if ms.startswith("contributed: "):
@@ -553,7 +573,8 @@ def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True):
             c = contributed.setdefault(cid, {"id": cid, "manuscript": ms[len("contributed: "):], "sides": 0})
             c["sides"] += 1
     (DATA / "tseg").mkdir(exist_ok=True)
-    with open(DATA / "tseg" / "flagged_pages.tsv", "w", encoding="utf-8") as f:
+    # (the Devanagari pages left out; a run on another script's pages has none, and leaves the list as it is)
+    with open(DATA / "tseg" / ("flagged_pages.tsv" if not script else f"flagged_pages_{script}.tsv"), "w", encoding="utf-8") as f:
         f.write("manuscript\timage\twhy left out\n")
         reasons = {}
         for ms, stem, img, js in pages["flagged"]:
@@ -575,10 +596,13 @@ def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True):
     if contributions:
         say(f"  contributed sides: {sum(c['sides'] for c in contributed.values())} from {len(contributed)} package(s) "
             f"(their editors' line counts borne out; python -m msocr.contributions quality)")
-    dl = torch.utils.data.DataLoader(Pages(pages["train"]), batch_size=batch, shuffle=True, num_workers=workers,
+    dl = torch.utils.data.DataLoader(Pages(pages["train"], height=height), batch_size=batch, shuffle=True, num_workers=workers,
                                      drop_last=True, persistent_workers=workers > 0)
     net = UNet().to(dev)
-    say(f"  parameters {sum(p.numel() for p in net.parameters()):,}")
+    if init:
+        net.load_state_dict(torch.load(init, map_location="cpu")["model"])
+    say(f"  parameters {sum(p.numel() for p in net.parameters()):,}" + (f"; from {init}" if init else "")
+        + (f"; pages of {script} (msocr.pagegt), {height} px high" if script else ""))
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
     total = epochs * len(dl)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=total, pct_start=0.1)
@@ -601,22 +625,27 @@ def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True):
         net.eval()
         ps, rs, fs = [], [], []
         for ms, stem, img, js in pages["val"]:
-            pb, pu, pd, s = predict_maps(net, img, dev)
+            pb, pu, pd, s = predict_maps(net, img, dev, height=height)
             ref = json.load(open(js))["lines"]
             tol = max(4.0, 0.012 * Image.open(img).height)
             p, r, f = agreement(vectorize(pb, pu, pd, s), ref, tol)
             ps.append(p), rs.append(r), fs.append(f)
         f1, p, r = statistics.mean(fs), statistics.mean(ps), statistics.mean(rs)
+        # the validation pages come in every size, and PyTorch keeps a cache of each size on the Mac's GPU, in memory it
+        # shares with everything else: given back after each pass (a run at 960 px reached 13 GB of a 17 GB machine)
+        if dev.type == "mps":
+            torch.mps.empty_cache()
         hw.writerow([ep, f"{statistics.mean(losses):.4f}", f"{f1:.4f}", f"{p:.4f}", f"{r:.4f}", f"{time.time() - t0:.0f}"])
         hist.flush()
         mark = ""
         if f1 > best:
             best = f1
-            torch.save({"model": net.state_dict(), "arch": {"out": 3}, "epoch": ep, "val_baseline_f1": f1, "img_h": IMG_H,
-                        "contributions": list(contributed.values())}, d / "best.pt")
+            torch.save({"model": net.state_dict(), "arch": {"out": 3}, "epoch": ep, "val_baseline_f1": f1, "img_h": height,
+                        "contributions": list(contributed.values()), "script": script, "init": str(init) if init else None}, d / "best.pt")
             mark = "  (best)"
-        say(f"  pass {ep:2d}/{epochs}  loss {statistics.mean(losses):.4f}  val baseline agreement with Kraken: "
-            f"P {p:.3f} R {r:.3f} F1 {f1:.3f}  {(time.time() - t0) / 60:5.1f} min{mark}")
+        say(f"  pass {ep:2d}/{epochs}  loss {statistics.mean(losses):.4f}  val baseline agreement with "
+            f"{'the lines people drew' if script else 'Kraken'}: P {p:.3f} R {r:.3f} F1 {f1:.3f}  "
+            f"{(time.time() - t0) / 60:5.1f} min since the start{mark}")
     say(f"[tseg] best validation F1 {best:.3f}; model {d / 'best.pt'}")
 
 
@@ -702,6 +731,10 @@ if __name__ == "__main__":
     a.add_argument("--batch", type=int, default=8)
     a.add_argument("--workers", type=int, default=4)
     a.add_argument("--no-contributions", action="store_true", help="leave out the folio sides contributed from Manuscribe")
+    a.add_argument("--script", help="train on msocr.pagegt's pages of this script (la-Latn): lines people drew, no review needed")
+    a.add_argument("--init", help="start from this model's weights")
+    a.add_argument("--height", type=int, default=IMG_H)
+    a.add_argument("--lr", type=float, default=1e-3)
     a = sub.add_parser("segment")
     a.add_argument("ms_id")
     a.add_argument("--model")
@@ -714,12 +747,13 @@ if __name__ == "__main__":
     a.add_argument("--all", action="store_true", help="every page Kraken has segmented, trained on or not")
     args = ap.parse_args()
     if args.cmd == "train":
-        if not args.reviewed:
+        if not args.reviewed and not args.script:
             print("[tseg] not training: Kraken's segmentation has not been marked as reviewed. Check the rowcheck reports\n"
                   "       and the flagged pages first (data/<ms>/rowcheck.txt, msocr.show <ms> --warned), then run\n"
                   "       python -m msocr.tseg train --run tseg1 --reviewed", flush=True)
             sys.exit(0)
-        train(args.run, args.epochs, args.batch, workers=args.workers, contributions=not args.no_contributions)
+        train(args.run, args.epochs, args.batch, lr=args.lr, workers=args.workers, contributions=not args.no_contributions,
+              script=args.script, init=args.init, height=args.height)
     elif args.cmd == "segment":
         imgs = None
         if args.pages:

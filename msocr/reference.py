@@ -23,7 +23,9 @@ so the same stages run with PyTorch (torch_segmenter, torch_recogniser) or ONNX 
     -> {box: [{"baseline", "outline", "text", "conf"}]}
     (with lm, a pack's language model as lm.load_dir gives it, every line is read with it; with seg, an adapted
     segmenter's manifest entry of `kind` "rtmdet-lines", the page's lines are found as boxes (msocr/columns.py), put in
-    NDL's reading order, and cut as columns or rows by their shape, into one block, "main")
+    NDL's reading order, and cut as columns or rows by their shape, into one block, "main"; with seg's `order` "xycut",
+    Manuscribe's segmenter's pieces are a codex's lines (columns.piece_rows), in one block; img_h the pack's height for
+    the segmenter)
 """
 import numpy as np
 from PIL import Image
@@ -38,8 +40,9 @@ def grey(page):
     return np.asarray(Image.fromarray(page).convert("L"))
 
 
-def segmenter_input(g):
-    h = P["segmenter"]["img_h"]
+def segmenter_input(g, img_h=None):
+    """img_h: a pack's own height for the segmenter (its pipeline.json: the Latin pack's 960), else msocr's"""
+    h = img_h or P["segmenter"]["img_h"]
     s = h / g.shape[0]
     w = max(16, round(g.shape[1] * s))
     x = 1.0 - np.asarray(Image.fromarray(g).resize((w, h), Image.BILINEAR), dtype=np.float32) / 255.0
@@ -165,12 +168,20 @@ def decode_lm(logits, chars, lm):
 
 # ---------------------------------------------------------------- a page
 
-def run_page(page, layout, segmenter, recogniser, chars, lm=None, recipe=None, how=None, seg=None):
+def run_page(page, layout, segmenter, recogniser, chars, lm=None, recipe=None, how=None, seg=None, img_h=None):
     if seg and seg.get("kind") == "rtmdet-lines":
         return {"main": run_boxes(page, segmenter, recogniser, chars, recipe, how, seg)}
     g = grey(page)
-    x, s, w = segmenter_input(g)
+    x, s, w = segmenter_input(g, img_h)
     pb, pu, pd = maps(segmenter(x)[0], w)
+    if seg and seg.get("order") == "xycut":
+        # a codex: the pieces in reading order (columns.piece_rows), one block, each cut with its band
+        out = []
+        for r in columns.piece_rows(lines(pb, pu, pd, s), g):
+            crop = linecut.cut_line(page, r["baseline"], *r["band"])
+            text, conf = decode(output_logits(recogniser(recogniser_input(crop, recipe)), how), chars, how)
+            out.append(dict(r, text=text, conf=conf))
+        return {"main": out}
     out = {}
     for box, rs in rows(lines(pb, pu, pd, s), g, layout).items():
         out[box] = []

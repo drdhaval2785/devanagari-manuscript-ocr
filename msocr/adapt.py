@@ -34,6 +34,14 @@ and the segmenter is Manuscribe's own (copied from its newest pack, the same fil
         recogniser's best class, its logit and the log of its sum at every step); lines/<k>-<n>.png the line as the
         recogniser takes it (resized, RGB), crops/<k>-<n>.png the cut of the first lines
 
+    .venv-onnx/bin/python -m msocr.adapt segmenter --pack <adapted pack> --model data/tseg/models/<run>/best.pt --id <new pack>
+        [--order xycut] [--site …]
+        a script's own segmenter in an adapted pack: Manuscribe's U-Net trained on that script's pages (msocr.tseg train
+        --script, on msocr.pagegt's pages), exported to ONNX at the height it learned at, which the new pack's
+        pipeline.json gives (segmenter.img_h); `order` xycut puts its lines in a codex's reading order
+        (columns.piece_rows), which a Manuscribe of pipeline version 5 reads. The pack is the given one's, its
+        segmenter replaced; the pages it learned from are named on its card.
+
 Kraken's preparation (kraken.lib.dataset.utils.ImageInputTransforms for a [1,H,0,1] model): grey, height H with the width
 in proportion (Lanczos), `pad` px of white each side, then max - x (1 - x with the white padding); its output is raw logits,
 (1, C, 1, T), class 0 the CTC blank. Measured on CATMuS test lines (CATMuS/medieval test/, 150 lines a manuscript), the
@@ -310,13 +318,119 @@ def ndl_pack(site, version, commit, script):
     return d, m
 
 
-def page_fixtures(pack_dir, images, crops=3):
+def segmenter_pack(site, base, model, pid, order, page_height=None):
+    """the adapted pack `base` again as `pid`, its segmenter Manuscribe's U-Net `model` (a tseg checkpoint trained on a
+    script's pages), exported to ONNX at its own height; pipeline version 5 where its lines are ordered as a codex's"""
+    import torch
+    import onnxruntime as ort
+    from . import pagegt, tseg
+    from .export_onnx import export
+    src = site / "packs" / base
+    m = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
+    d = site / "packs" / pid
+    if d.exists():
+        raise SystemExit(f"[adapt] {d} exists: a pack is never replaced under its own name")
+    d.mkdir(parents=True)
+    for f in src.iterdir():
+        if f.name not in ("manifest.json", m["models"]["segmenter"]["file"]):
+            shutil.copyfile(f, d / f.name)
+    ck = torch.load(model, map_location="cpu")
+    net = tseg.UNet(**ck.get("arch", {}))
+    net.load_state_dict(ck["model"])
+    net = net.float().eval()
+    h = int(ck.get("img_h") or 640)
+    diff = export(net, torch.rand(1, 1, h, 1024), str(d / "segmenter.onnx"), {"x": {0: "n", 3: "w"}, "y": {0: "n", 3: "w"}})
+    if diff > 1e-3:
+        raise SystemExit(f"[adapt] the segmenter's ONNX differs from PyTorch by {diff}")
+    pj = json.loads((d / "pipeline.json").read_text(encoding="utf-8"))
+    pj["segmenter"]["img_h"] = h
+    (d / "pipeline.json").write_text(json.dumps(pj, ensure_ascii=False, indent=2), encoding="utf-8")
+    sets = pagegt.pages(ck.get("script") or "la-Latn")
+    learned = sorted({ms.split("/")[0] for ms, *_ in sets["train"]})
+    datasets = [{"id": k, "title": pagegt.DATASETS[k]["title"], "url": "https://github.com/" + pagegt.DATASETS[k]["repo"], "licence": pagegt.DATASETS[k]["licence"]} for k in learned]
+    seg = {"file": "segmenter.onnx", "sha256": sha256(d / "segmenter.onnx"), "bytes": (d / "segmenter.onnx").stat().st_size,
+           "source": str(Path(model).relative_to(ROOT)) if Path(model).is_absolute() else str(model), "max_diff_from_pytorch": diff,
+           "licence": "CC BY-NC-SA 4.0", "run": Path(model).parent.name, "order": order,
+           "input": {"name": "x", "dtype": "float32", "shape": [1, 1, h, "w"],
+                     "meaning": f"the page in grey, ink high (1 - grey/255), scaled to height {h}, padded with 0 to a width that is a multiple of {pj['segmenter']['pad_to']}"},
+           "output": {"name": "y", "dtype": "float32", "shape": [1, 3, h, "w"], "meaning": "channel 0: baseline logit; 1 and 2: distance up and down from the baseline, divided by " + str(pj["segmenter"]["norm"])},
+           "card": {"learned_from": datasets, "pages": len(sets["train"]), "validation_f1": ck.get("val_baseline_f1"), "from": ck.get("init"),
+                    "about": "Manuscribe's line segmenter, trained further on pages of this script whose lines people drew (msocr.pagegt), each dataset under CC BY 4.0, credited here"}}
+    m["models"]["segmenter"] = seg
+    m["pack"] = pid
+    m["created"] = datetime.datetime.now().isoformat(timespec="seconds")
+    if page_height:
+        m["page_height"] = {"median": page_height, "about": "the height a side's leaf is drawn at for this pack, in px"}
+    if order == "xycut":
+        m["pipeline_version"] = 5
+        m["needs"]["pipeline_version"] = 5
+    m["files"] = {n: {"sha256": sha256(d / n), "bytes": (d / n).stat().st_size} for n in m["files"]}
+    m["licence"] = f"segmenter CC BY-NC-SA 4.0 (Manuscribe's, trained on {', '.join(x['title'] for x in datasets)}); recogniser " + m["models"]["recogniser"]["licence"] + f" ({m['models']['recogniser'].get('run')})"
+    (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+    return d, m
+
+
+def codex_fixtures(pack_dir, m, images, page_height, crops=3):
+    """page fixtures for a pack whose segmenter is Manuscribe's own with order xycut: each page drawn page_height high
+    (pages/<k>.png), the segmenter's input (pages/<k>.seg.png, grey) and output (pages/<k>.y.f32), and in pages.json the
+    pieces (tseg.vectorize), the codex's rows (columns.piece_rows), each row's text and confidence; lines/<k>-<n>.png
+    each row resized for the recogniser (grey, before its padding), crops/ the cut of the first rows"""
+    from . import columns as C, linecut, reference as R, tseg
+    import onnxruntime as ort
+    from PIL import Image
+    seg, rec = m["models"]["segmenter"], m["models"]["recogniser"]
+    P = json.loads((Path(pack_dir) / "pipeline.json").read_text(encoding="utf-8"))
+    img_h = P["segmenter"]["img_h"]
+    chars = json.loads((Path(pack_dir) / rec["chars"]).read_text(encoding="utf-8"))
+    ss = ort.InferenceSession(str(model_file(pack_dir, m, "segmenter")), providers=["CPUExecutionProvider"])
+    rs = ort.InferenceSession(str(model_file(pack_dir, m, "recogniser")), providers=["CPUExecutionProvider"])
+    out = DATA / "fixtures" / "adapted" / m["pack"]
+    if out.exists():
+        shutil.rmtree(out)
+    for sub in ("pages", "lines", "crops"):
+        (out / sub).mkdir(parents=True)
+    pages = []
+    for k, f in enumerate(images):
+        im = Image.open(f).convert("RGB")
+        if page_height and im.height != page_height:
+            im = im.resize((round(im.width * page_height / im.height), page_height), Image.BILINEAR)
+        page = np.asarray(im)
+        im.save(out / "pages" / f"{k}.png")
+        g = R.grey(page)
+        x, sc, w = R.segmenter_input(g, img_h)
+        Image.fromarray(np.round((1 - x[0, 0, :, :w]) * 255).astype(np.uint8)).save(out / "pages" / f"{k}.seg.png")
+        y = ss.run(None, {ss.get_inputs()[0].name: x})[0]
+        y.astype("<f4").tofile(out / "pages" / f"{k}.y.f32")
+        pb, pu, pd = R.maps(y[0], w)
+        pieces = R.lines(pb, pu, pd, sc)
+        rows = C.piece_rows(pieces, g)
+        lines = []
+        for n, r in enumerate(rows):
+            crop = linecut.cut_line(page, r["baseline"], *r["band"])
+            if n < crops:
+                Image.fromarray(crop).save(out / "crops" / f"{k}-{n}.png")
+            xi = R.recogniser_input(crop, rec["prepare"])
+            pad = (rec["prepare"] or {}).get("pad", 0)
+            grey_line = np.round((1 - xi[0, 0, :, pad:xi.shape[3] - pad]) * 255).astype(np.uint8)
+            Image.fromarray(grey_line).save(out / "lines" / f"{k}-{n}.png")
+            yy = rs.run(None, {rs.get_inputs()[0].name: xi})[0]
+            text, conf = R.decode(R.output_logits(yy, rec["decode"]), chars, rec["decode"])
+            lines.append(dict(r, n=n, text=text, conf=conf, shape=list(xi.shape)))
+        pages.append({"k": k, "source": Path(f).name, "size": [page.shape[1], page.shape[0]], "seg": [int(x.shape[2]), int(x.shape[3]), w, sc],
+                      "y": list(y.shape), "pieces": pieces, "lines": lines})
+    (out / "pages.json").write_text(json.dumps({"pack": m["pack"], "kind": "codex", "pages": pages}, ensure_ascii=False), encoding="utf-8")
+    return out, pages
+
+
+def page_fixtures(pack_dir, images, crops=3, page_height=None):
     from . import columns as C, linecut, reference as R
     import onnxruntime as ort
     from PIL import Image
     pack_dir = Path(pack_dir)
     m = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
     seg, rec = m["models"]["segmenter"], m["models"]["recogniser"]
+    if seg.get("order") == "xycut":
+        return codex_fixtures(pack_dir, m, images, page_height or (m.get("page_height") or {}).get("median"), crops)
     chars = json.loads((pack_dir / rec["chars"]).read_text(encoding="utf-8"))
     ss = ort.InferenceSession(str(model_file(pack_dir, m, "segmenter")), providers=["CPUExecutionProvider"])
     rs = ort.InferenceSession(str(model_file(pack_dir, m, "recogniser")), providers=["CPUExecutionProvider"])
@@ -376,9 +490,17 @@ def main():
     nd.add_argument("--commit", required=True, help="the commit of ndl-lab/ndlkotenocr-lite whose files are fetched")
     nd.add_argument("--script", default="ja-Jpan")
     nd.add_argument("--site", default=str(SITE))
+    sg = sub.add_parser("segmenter")
+    sg.add_argument("--pack", required=True, help="the adapted pack whose recogniser the new pack keeps")
+    sg.add_argument("--model", required=True)
+    sg.add_argument("--id", required=True)
+    sg.add_argument("--order", default="rows", choices=["rows", "xycut"])
+    sg.add_argument("--page-height", type=int, help="the leaf's height a side is drawn at for this pack")
+    sg.add_argument("--site", default=str(SITE))
     pg = sub.add_parser("pages")
     pg.add_argument("pack")
     pg.add_argument("image", nargs="+")
+    pg.add_argument("--page-height", type=int, help="draw each page this high (a codex pack's: its page_height)")
     a = ap.parse_args()
     if a.cmd == "ndl":
         d, m = ndl_pack(Path(a.site), a.version, a.commit, a.script)
@@ -388,8 +510,16 @@ def main():
         print(f"[adapt] {m['pack']}: {d} (fetched from NDL: segmenter {m['models']['segmenter']['bytes'] / 1e6:.1f} MB, "
               f"recogniser {m['models']['recogniser']['bytes'] / 1e6:.1f} MB, {m['models']['recogniser']['classes'] - 1} characters)")
         return
+    if a.cmd == "segmenter":
+        d, m = segmenter_pack(Path(a.site), a.pack, a.model, a.id, a.order, a.page_height)
+        from . import site as S
+        S.write_index(Path(a.site))
+        S.write_docs(Path(a.site))
+        print(f"[adapt] {m['pack']}: {d} (segmenter {m['models']['segmenter']['run']} at {m['models']['segmenter']['input']['shape'][2]} px, "
+              f"order {a.order}, pipeline version {m['pipeline_version']}; |Δ| {m['models']['segmenter']['max_diff_from_pytorch']:.2g})")
+        return
     if a.cmd == "pages":
-        out, pages = page_fixtures(a.pack, a.image)
+        out, pages = page_fixtures(a.pack, a.image, page_height=a.page_height)
         print(f"[adapt] {len(pages)} page fixtures, {sum(len(p['lines']) for p in pages)} lines, in {out}")
         return
     if a.cmd == "kraken":

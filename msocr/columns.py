@@ -18,6 +18,15 @@ how NDL's recogniser takes a column (PIL's ROTATE_90). Its JavaScript port is Ma
         the box, kept to the page, as a line: a column read downwards, else a row read rightwards; `band` (above,
         below) the px each side of the baseline, chosen so that the cut copies the box's pixels exactly
 
+A codex's lines from Manuscribe's own segmenter (a pack whose segmenter's `order` is "xycut": the Latin pack): its
+line pieces (tseg.vectorize) put in reading order by the same XY-cut, rather than by the row finder made for pothis
+(msocr/align.py), which runs a codex's two columns into one row and drops its glosses and short lines (measured on
+HTR-United's Latin pages, 30 November 2026: 37 % CER against 9 %):
+    piece_band(piece) -> (above, below)   from its outline: the farthest it reaches above and below its baseline
+    split_gutters(pieces, bands, g)       the pieces cut where they cross a gutter between columns
+    piece_rows(pieces, g) -> [{baseline, outline, band}]   the pieces in reading order, those that carry on one
+                                          another's baseline joined
+
 The reading order is NDL's, ported from ndlkotenocr-lite (src/reading_order/xy_cut/block_xy_cut.py, `solve`, and
 order/reorder.py, `remove_dup`), © National Diet Library, Japan, released under CC BY 4.0
 (https://github.com/ndl-lab/ndlkotenocr-lite), as it runs in Kotenseki-Lite, whose every box is a main-text line (so
@@ -265,3 +274,139 @@ def line(box, w, h):
     cy = y0 + above - 0.5
     return {"baseline": [[x0, cy], [x1 - 1, cy]], "outline": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
             "band": [above, (y1 - y0) - above], "vertical": False}
+
+
+# ---------------------------------------------------------------- a codex's lines from Manuscribe's segmenter
+
+def _at(bl, x):
+    """the baseline's height at x: np.interp over its points (sorted by x), held at its ends"""
+    return float(np.interp(x, [q[0] for q in bl], [q[1] for q in bl]))
+
+
+def piece_band(piece):
+    bl = sorted(piece["baseline"])
+    x0, x1 = bl[0][0], bl[-1][0]
+    poly = piece["boundary"]
+    if len(poly) < 3:
+        return 8.0, 3.0
+    ups = [_at(bl, min(max(x, x0), x1)) - y for x, y in poly]
+    return max(2.0, max(ups)), max(2.0, max(-u for u in ups))
+
+
+def percentile(values, q):
+    """numpy's percentile (its linear method, and its way of interpolating) of 8-bit values"""
+    a = np.sort(np.asarray(values, dtype=np.float64))
+    idx = (q / 100) * (len(a) - 1)
+    lo = int(np.floor(idx))
+    hi = min(lo + 1, len(a) - 1)
+    t = idx - lo
+    d = a[hi] - a[lo]
+    return float(a[hi] - d * (1 - t)) if t >= 0.5 else float(a[lo] + d * t)
+
+
+def _gaps(dark, xs, least):
+    """the stretches without ink inside a piece's band, at least `least` px long -> [(x0, x1)]"""
+    runs, start = [], None
+    for i, d in enumerate(list(dark) + [True]):
+        if not d and start is None:
+            start = i
+        elif d and start is not None:
+            if i - start >= least and start > 0 and i < len(dark):
+                runs.append((int(xs[start]), int(xs[i - 1])))
+            start = None
+    return runs
+
+
+def split_gutters(pieces, bands, g):
+    """On a page in columns whose lines stand at the same heights, the segmenter's baseline runs on across the gutter.
+    Along each piece, its band's columns of pixels without ink (fewer than two pixels darker than halfway between the
+    paper and the ink: the 90th and 5th percentiles of every seventh column of every band); a gutter is where at least
+    half the pieces crossing it, and three or more, have a stretch without ink 0.8 of their band's height long or more;
+    every piece that crosses a gutter is cut at its longest stretch without ink near it (a quarter of its band's height
+    or more, within a band's height of the gutter); one with none there (a heading across the columns) is left whole
+    -> (pieces, bands)"""
+    H, W = g.shape
+    prof = []
+    for l, (a, b) in zip(pieces, bands):
+        bl = sorted(l["baseline"])
+        x0, x1 = int(max(0, bl[0][0])), int(min(W - 1, bl[-1][0]))
+        xs = np.arange(x0, x1 + 1)
+        ys = np.interp(xs, [q[0] for q in bl], [q[1] for q in bl])
+        top = np.clip((ys - a).astype(int), 0, H - 1)
+        bot = np.clip((ys + b).astype(int), 0, H - 1)
+        prof.append((xs, [g[top[i]:bot[i] + 1, x] for i, x in enumerate(xs)]))
+    sample = [c for _, cols in prof for c in cols[::7]]
+    allpx = np.concatenate(sample) if sample else np.array([255], np.uint8)
+    thr = (percentile(allpx, 90) + percentile(allpx, 5)) / 2
+    darks = [[int((c < thr).sum()) >= 2 for c in cols] for xs, cols in prof]
+    span, gapc = np.zeros(W, int), np.zeros(W, int)
+    for (xs, _), dark, (a, b) in zip(prof, darks, bands):
+        if not len(xs):
+            continue
+        span[xs[0]:xs[-1] + 1] += 1
+        for gx0, gx1 in _gaps(dark, xs, 0.8 * (a + b)):
+            gapc[gx0:gx1 + 1] += 1
+    gutter = (gapc >= 3) & (gapc * 2 >= span)
+    runs, x = [], 0
+    while x < W:
+        if gutter[x]:
+            x1 = x
+            while x1 + 1 < W and gutter[x1 + 1]:
+                x1 += 1
+            runs.append((x, x1))
+            x = x1 + 1
+        else:
+            x += 1
+    out_p, out_b = [], []
+    for l, band, (xs, _), dark in zip(pieces, bands, prof, darks):
+        bl = sorted(l["baseline"])
+        h = band[0] + band[1]
+        cuts = []
+        for gx0, gx1 in runs:
+            if not len(xs) or xs[0] >= gx0 or xs[-1] <= gx1:
+                continue
+            near = [r for r in _gaps(dark, xs, 0.25 * h) if r[1] >= gx0 - h and r[0] <= gx1 + h]
+            if near:
+                cuts.append(max(near, key=lambda r: r[1] - r[0]))
+        if not cuts:
+            out_p.append(l)
+            out_b.append(band)
+            continue
+        cuts.sort()
+        edges = [bl[0][0] - 1] + [c for gx in cuts for c in gx] + [bl[-1][0] + 1]
+        for k in range(0, len(edges), 2):
+            lo, hi = edges[k], edges[k + 1]
+            part = [[max(lo, bl[0][0]), _at(bl, lo)]] + [q for q in bl if lo < q[0] < hi] + [[min(hi, bl[-1][0]), _at(bl, hi)]]
+            if part[-1][0] - part[0][0] >= 2:
+                out_p.append({"baseline": part, "boundary": [q for q in l["boundary"] if lo <= q[0] <= hi]})
+                out_b.append(band)
+    return out_p, out_b
+
+
+def piece_rows(pieces, g):
+    """The segmenter's pieces (tseg.vectorize, in page px; g the grey page) as a codex's lines: each with its band,
+    cut at the gutters, their boxes put in NDL's reading order (ranks), a piece joined to the one before it where it
+    carries on its baseline (it starts at most a fifth of a line height back from where that ends and at most four line
+    heights on, within 0.4 of the band above its baseline of the same height) -> [{baseline, outline, band}], the
+    outline the band about the baseline"""
+    if not pieces:
+        return []
+    bands = [piece_band(l) for l in pieces]
+    pieces, bands = split_gutters(pieces, bands, g)
+    pts = [l["boundary"] + l["baseline"] for l in pieces]
+    boxes = [[int(min(q[0] for q in p)), int(min(q[1] for q in p)), int(max(q[0] for q in p)) + 1, int(max(q[1] for q in p)) + 1, 1.0] for p in pts]
+    r = ranks(boxes)
+    rows = []
+    for i in sorted(range(len(pieces)), key=lambda i: r[i]):
+        bl = sorted(pieces[i]["baseline"])
+        a, b = bands[i]
+        if rows:
+            pbl, (pa, pb) = rows[-1]
+            gap = bl[0][0] - pbl[-1][0]
+            lh = max(pa + pb, a + b)
+            if -0.2 * lh <= gap <= 4 * lh and abs(bl[0][1] - pbl[-1][1]) <= 0.4 * max(pa, a):
+                rows[-1] = (pbl + bl, (max(pa, a), max(pb, b)))
+                continue
+        rows.append((bl, (a, b)))
+    return [{"baseline": bl, "band": [a, b], "outline": [[x, y - a] for x, y in bl] + [[x, y + b] for x, y in bl[::-1]]} for bl, (a, b) in rows]
+
