@@ -56,6 +56,13 @@ DATASETS = {
     "eutyches": {"repo": "malamatenia/Eutyches", "title": "Eutyches", "licence": "CC BY 4.0", "script": "la-Latn"},
     "boccace": {"repo": "PSL-Chartes-HTR-Students/HN2021-Boccace", "title": "De la généalogie des dieux", "licence": "CC BY 4.0", "script": "la-Latn"},
     "iforal": {"repo": "Arch-W/iForal-Dataset", "title": "iForal", "licence": "CC BY 4.0", "script": "la-Latn"},
+    # Arabic script (2026-11-30): RASAM 1 and 2, Maghribi manuscripts of BULAC; the PAGE files are in the repository,
+    # the images on BULAC's IIIF server (list-images.tsv), fetched beside them, a few a manuscript
+    "rasam": {"repo": "calfa-co/rasam-dataset", "title": "RASAM (Maghribi Arabic manuscripts, BULAC)", "licence": "Apache-2.0", "script": "ar-Arab",
+              "manuscript": lambda rel: re.sub(r"^BULAC_MS_ARA_(.+)_\d+$", r"MS.ARA.\1", Path(rel).stem)},
+    # Hebrew (2026-11-30): the Vienna HTR winter school's group, BL Or. 10037 (Mishneh Torah, 15th century); CC BY-SA,
+    # read here only to measure, never published
+    "vienna-hebrew": {"repo": "HTR-School-Vienna/2025-hebrew", "title": "HTR Winter School 2025, Hebrew (BL Or. 10037)", "licence": "CC BY-SA 4.0", "script": "he-Hebr"},
     # Greek (2026-11-30): Zenodo's zips, unpacked into data/outside/greek/<dir> (no repository)
     "eparchos": {"dir": "greek/eparchos", "title": "EPARCHOS (Greek minuscule, c. 1500-1530)", "url": "https://zenodo.org/records/4095301", "licence": "CC BY 4.0", "script": "grc-Grek"},
     "stavronikita53": {"dir": "greek/stav53", "title": "Stavronikita Monastery, Collection no. 53", "url": "https://zenodo.org/records/5595669", "licence": "CC BY 4.0", "script": "grc-Grek"},
@@ -389,7 +396,8 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
     man = json.loads((pk / "manifest.json").read_text(encoding="utf-8"))
     rec = man["models"]["recogniser"]
     chars = json.loads((pk / rec["chars"]).read_text(encoding="utf-8"))
-    sess = ort.InferenceSession(str(pk / rec["file"]), providers=["CPUExecutionProvider"])
+    from .adapt import model_file
+    sess = ort.InferenceSession(str(model_file(pk, man, "recogniser")), providers=["CPUExecutionProvider"])
     name = sess.get_inputs()[0].name
     readf = lambda crop: R.decode(R.output_logits(sess.run(None, {name: R.recogniser_input(crop, rec["prepare"])})[0], rec["decode"]), chars, rec["decode"])[0]
     nfc = lambda t: unicodedata.normalize("NFC", t or "").strip()
@@ -409,6 +417,9 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
         ref = json.loads(js.read_text(encoding="utf-8"))
         truth = ref["lines"]
         texts = [nfc(t.get("norm", t["text"])) for t in truth]
+        if not any(texts):
+            # lines drawn and none transcribed (two of RASAM's manuscripts): nothing to read the page against
+            continue
         im = Image.open(img).convert("RGB")
         if page_height and im.height > page_height:
             # the page as Manuscribe draws it for a pack whose page_height this is (the whole scan as the leaf), the true
@@ -423,9 +434,9 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
         g = R.grey(page)
         pb, pu, pd, s = tseg.predict_maps(net, img, dev, height=height)
         pieces = tseg.vectorize(pb, pu, pd, s)
-        if rows == "xycut":
+        if rows in ("xycut", "xycut-rl"):
             from . import columns as C
-            found = [(r["baseline"], None, r["band"]) for r in C.piece_rows(pieces, g)]
+            found = [(r["baseline"], None, r["band"]) for r in C.piece_rows(pieces, g, rtl=rows == "xycut-rl")]
         else:
             found = [(bl, ol, None) for bl, ol in R.rows(pieces, g, "linear").get("main", [])]
         tol = max(4.0, 0.006 * ref["size"][1])
@@ -489,7 +500,7 @@ def main():
     s.add_argument("--script", default="la-Latn")
     s.add_argument("--limit", type=int)
     s.add_argument("--no-oracle", action="store_true")
-    s.add_argument("--rows", default="manuscribe", choices=["manuscribe", "xycut"])
+    s.add_argument("--rows", default="manuscribe", choices=["manuscribe", "xycut", "xycut-rl"])
     s.add_argument("--only", help="manuscripts whose name matches this (a regular expression)")
     s.add_argument("--page-height", type=int, help="draw each page this high first, as Manuscribe would")
     a = ap.parse_args()

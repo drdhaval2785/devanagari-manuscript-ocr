@@ -79,7 +79,11 @@ def sha256(path):
 # ---------------------------------------------------------------- kraken
 
 def kraken_model(path):
-    """-> (the network, its characters in class order after the blank, what it says of itself)"""
+    """-> (the network, its characters in class order after the blank, what it says of itself). A VGSL model (.mlmodel)
+    takes grey lines; a kraken 7 model in safetensors (PP-OCRv6) takes them in colour (RGB), and kraken pads it by its
+    inference default (16 px), as its metadata does not say"""
+    if Path(path).suffix == ".safetensors":
+        return kraken7_model(path)
     from kraken.lib import vgsl
     m = vgsl.TorchVGSLModel.load_model(str(path))
     m.eval()
@@ -101,6 +105,45 @@ def kraken_model(path):
     return m, chars, meta
 
 
+def kraken7_model(path):
+    """a kraken 7 recognition model (safetensors: PP-OCRv6) -> (its network, characters, what it says of itself)"""
+    from kraken.models import load_models
+    ms = [m for m in load_models(str(path)) if "recognition" in m.model_type]
+    if len(ms) != 1:
+        raise SystemExit(f"[adapt] {path}: {len(ms)} recognition models in it: one is adapted")
+    m = ms[0]
+    m.eval()
+    if m.input[1] not in (1, 3) or m.input[2] <= 1 or m.input[3] != 0:
+        raise SystemExit(f"[adapt] {path}: input {m.input}: only line models of a fixed height and any width are adapted")
+    l2c = {ls[0]: c for c, ls in m.codec.c2l.items() if len(ls) == 1}
+    n = max(l2c) if l2c else 0
+    missing = [i for i in range(1, n + 1) if i not in l2c]
+    if missing or len(l2c) != len(m.codec.c2l):
+        raise SystemExit(f"[adapt] {path}: classes {missing[:5]}… stand for no single character: not adapted")
+    chars = [l2c[i] for i in range(1, n + 1)]
+    bb = getattr(m.nn, "backbone", None)
+    if bb is not None and type(bb).__name__ == "PPLCNetV4":
+        # its last pooling takes the feature map's height as its kernel at run time (avg_pool2d(x, (h, 2))), which a
+        # trace cannot export; the line's height is fixed, so h is too: found by a dry run and written in as a constant
+        import types
+        import torch
+        import torch.nn.functional as F
+        stages = ("conv1", "blocks2", "blocks3", "blocks4", "blocks5", "blocks6")
+
+        def body(self, x):
+            for k in stages:
+                x = getattr(self, k)(x)
+            return x
+        with torch.no_grad():
+            h = int(body(bb, torch.zeros(1, m.input[1], m.input[2], 64)).shape[2])
+        bb.forward = types.MethodType(lambda self, x: F.avg_pool2d(body(self, x), kernel_size=(h, 2)), bb)
+    md = m.user_metadata or {}
+    acc = md.get("accuracy") or []
+    meta = {"spec": f"{type(m).__name__} {getattr(m, 'variant', '')}".strip(), "height": m.input[2], "channels": m.input[1],
+            "pad": 16, "normal": "NFD", "accuracy": acc[-1][1] if acc and isinstance(acc[-1], (list, tuple)) else None}
+    return m, chars, meta
+
+
 def kraken_to_onnx(path, onnx_path, work):
     """Trace the kraken model here (kraken is in this environment), export the trace in .venv-onnx (onnx is there), and
     compare ONNX Runtime with the traced network at two widths -> the largest difference"""
@@ -116,9 +159,10 @@ def kraken_to_onnx(path, onnx_path, work):
             return self.nn(x, None)[0]
 
     w = Wrap(m.nn).eval()
-    H = meta["height"]
+    H, C = meta["height"], meta.get("channels", 1)
     torch.manual_seed(0)
-    xs = {W: torch.rand(1, 1, H, W) for W in (640, 1500)}
+    # an odd width as well: a padding worked out from the width at the trace would be fixed there and show at another
+    xs = {W: torch.rand(1, C, H, W) for W in (640, 1001, 1500)}
     with torch.no_grad():
         ts = torch.jit.trace(w, xs[640])
         for W, x in xs.items():
@@ -133,7 +177,7 @@ def kraken_to_onnx(path, onnx_path, work):
         "torch.onnx.export(ts, (x,), out, input_names=['x'], output_names=['y'], dynamic_axes={'x': {3: 'w'}, 'y': {3: 't'}}, opset_version=17, dynamo=False)\n"
         "s = ort.InferenceSession(out, providers=['CPUExecutionProvider'])\n"
         "d = 0.0\n"
-        "for W in (640, 1500):\n"
+        "for W in (640, 1001, 1500):\n"
         "    o = s.run(None, {'x': np.load(w + '/x%d.npy' % W)})[0]; r = np.load(w + '/y%d.npy' % W)\n"
         "    assert o.shape == r.shape, (o.shape, r.shape)\n"
         "    d = max(d, float(np.abs(o - r).max()))\n"
@@ -158,22 +202,57 @@ def own_pack(site):
     return d, json.loads((d / "manifest.json").read_text(encoding="utf-8"))
 
 
-def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3):
+def bidi_data(chars):
+    """what Manuscribe's port of the bidirectional algorithm (recogbidi.js) needs of a recogniser's characters, from
+    kraken's own tables (kraken.lib.bidi, Unicode 17.0.0): each one's class where it is not L, its paired bracket, its
+    mirror image; keyed by code point. None where no character is written right to left (R, AL): the algorithm then
+    leaves every line as it is read, and the pack needs none of it"""
+    from kraken.lib.bidi import BRACKETS, MIRRORED, UCD_VERSION, bidi_class
+    cps = sorted({ord(c) for c in chars})
+    classes = {str(cp): bidi_class(cp) for cp in cps if bidi_class(cp) != "L"}
+    if not any(v in ("R", "AL") for v in classes.values()):
+        return None
+    return {"ucd": UCD_VERSION, "classes": classes,
+            "brackets": {str(cp): [BRACKETS[cp][0], BRACKETS[cp][1]] for cp in cps if cp in BRACKETS},
+            "mirrored": {str(cp): MIRRORED[cp] for cp in cps if cp in MIRRORED}}
+
+
+def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3, shared=None, order=None):
     """an adapted pack in site/packs/<pid>/: the recogniser and its characters, Manuscribe's segmenter and pipeline.json,
-    or those of the adapted pack seg_from (NDL's line detector, which Manuscribe fetches from NDL: not copied here)"""
+    or those of the adapted pack seg_from (NDL's line detector, which Manuscribe fetches from NDL: not copied here). With
+    `shared` the recogniser is kept once for the packs that read with it, in site/shared/<shared>/, and the manifest's
+    `fetch` is the path to it from the pack's folder (pipeline 6)"""
     d = site / "packs" / pid
     d.mkdir(parents=True, exist_ok=True)
     src_dir, src = (site / "packs" / seg_from, json.loads((site / "packs" / seg_from / "manifest.json").read_text(encoding="utf-8"))) if seg_from else own_pack(site)
-    shutil.copyfile(recogniser_file, d / "recogniser.onnx")
+    if shared:
+        sd = site / "shared" / shared
+        sd.mkdir(parents=True, exist_ok=True)
+        if not (sd / "recogniser.onnx").exists() or sha256(sd / "recogniser.onnx") != sha256(recogniser_file):
+            shutil.copyfile(recogniser_file, sd / "recogniser.onnx")
+        rec_path = sd / "recogniser.onnx"
+        (d / "recogniser.onnx").unlink(missing_ok=True)
+    else:
+        shutil.copyfile(recogniser_file, d / "recogniser.onnx")
+        rec_path = d / "recogniser.onnx"
     (d / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
     seg = dict(src["models"]["segmenter"])
+    if order:
+        seg["order"] = order                         # (xycut-rl: the same segmenter, its columns read from the right)
     if not seg.get("fetch"):
-        shutil.copyfile(src_dir / seg["file"], d / seg["file"])
+        if pipeline >= 6 and seg_from:
+            # the segmenter of the pack it comes from, fetched from that pack's folder rather than copied (pipeline 6)
+            seg["fetch"] = f"../{seg_from}/{seg['file']}"
+            (d / seg["file"]).unlink(missing_ok=True)
+        else:
+            shutil.copyfile(src_dir / seg["file"], d / seg["file"])
     shutil.copyfile(src_dir / "pipeline.json", d / "pipeline.json")
     files = {name: {"sha256": sha256(d / name), "bytes": (d / name).stat().st_size} for name in ("pipeline.json", "recogniser_chars.json")}
-    rec = {"file": "recogniser.onnx", "sha256": sha256(d / "recogniser.onnx"), "bytes": (d / "recogniser.onnx").stat().st_size,
+    rec = {"file": "recogniser.onnx", "sha256": sha256(rec_path), "bytes": rec_path.stat().st_size,
            "chars": "recogniser_chars.json", "classes": len(chars) + 1, "licence": licence, "run": source["name"],
            "prepare": prepare, "decode": how, "source": source, "card": card}
+    if shared:
+        rec["fetch"] = f"../../shared/{shared}/recogniser.onnx"
     m = {"pack": pid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "origin": "adapted", "script": script,
          "pipeline_version": pipeline, "spacer_version": None, "runtime": "ONNX Runtime (Web 1.31.1)",
          "needs": {"runtime": RUNTIME, "pipeline_version": pipeline},
@@ -262,6 +341,9 @@ def fetched(url, cache):
 def model_file(pack_dir, m, k):
     """a pack's model file: in its folder, or, fetched from its source, in data/outside/<pack>/"""
     name = m["models"][k]["file"]
+    f = m["models"][k].get("fetch")
+    if f and "://" not in f and (Path(pack_dir) / f).exists():       # a file the site keeps once for several packs
+        return (Path(pack_dir) / f).resolve()
     for d in (Path(pack_dir), DATA / "outside" / m["pack"]):
         if (d / name).exists():
             return d / name
@@ -407,7 +489,7 @@ def codex_fixtures(pack_dir, m, images, page_height, crops=3):
         y.astype("<f4").tofile(out / "pages" / f"{k}.y.f32")
         pb, pu, pd = R.maps(y[0], w)
         pieces = R.lines(pb, pu, pd, sc)
-        rows = C.piece_rows(pieces, g)
+        rows = C.piece_rows(pieces, g, rtl=seg.get("order") == "xycut-rl")
         lines = []
         for n, r in enumerate(rows):
             crop = linecut.cut_line(page, r["baseline"], *r["band"])
@@ -415,8 +497,9 @@ def codex_fixtures(pack_dir, m, images, page_height, crops=3):
                 Image.fromarray(crop).save(out / "crops" / f"{k}-{n}.png")
             xi = R.recogniser_input(crop, rec["prepare"])
             pad = (rec["prepare"] or {}).get("pad", 0)
-            grey_line = np.round((1 - xi[0, 0, :, pad:xi.shape[3] - pad]) * 255).astype(np.uint8)
-            Image.fromarray(grey_line).save(out / "lines" / f"{k}-{n}.png")
+            # the line as the recogniser takes it, before its padding: grey, or in colour (kraken's colour recipe)
+            ready = np.round((1 - xi[0, :, :, pad:xi.shape[3] - pad]) * 255).astype(np.uint8)
+            Image.fromarray(ready.transpose(1, 2, 0) if ready.shape[0] == 3 else ready[0]).save(out / "lines" / f"{k}-{n}.png")
             yy = rs.run(None, {rs.get_inputs()[0].name: xi})[0]
             text, conf = R.decode(R.output_logits(yy, rec["decode"]), chars, rec["decode"])
             lines.append(dict(r, n=n, text=text, conf=conf, shape=list(xi.shape)))
@@ -433,7 +516,7 @@ def page_fixtures(pack_dir, images, crops=3, page_height=None):
     pack_dir = Path(pack_dir)
     m = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
     seg, rec = m["models"]["segmenter"], m["models"]["recogniser"]
-    if seg.get("order") == "xycut":
+    if seg.get("order") in ("xycut", "xycut-rl"):
         return codex_fixtures(pack_dir, m, images, page_height or (m.get("page_height") or {}).get("median"), crops)
     chars = json.loads((pack_dir / rec["chars"]).read_text(encoding="utf-8"))
     ss = ort.InferenceSession(str(model_file(pack_dir, m, "segmenter")), providers=["CPUExecutionProvider"])
@@ -493,7 +576,9 @@ def main():
     k.add_argument("--segmenter-from", help="an adapted pack whose segmenter the new pack takes (NDL's line detector)")
     k.add_argument("--binarise", type=int, help="the grey line made black and white at this threshold first, as the model learned")
     k.add_argument("--page-height", type=int, help="the leaf's height a side is drawn at for this pack")
-    k.add_argument("--pipeline", type=int, default=3, help="the pipeline version the pack needs (5 where it binarises)")
+    k.add_argument("--pipeline", type=int, default=3, help="the pipeline version the pack needs (5 where it binarises, 6 in colour as kraken reads)")
+    k.add_argument("--shared", help="keep the recogniser once on the site, in shared/<this>/, for every pack reading with it")
+    k.add_argument("--order", choices=["rows", "xycut", "xycut-rl"], help="the segmenter's reading order, where not that of the pack it comes from (xycut-rl: a codex written right to left)")
     f = sub.add_parser("fixtures")
     f.add_argument("pack")
     f.add_argument("parquet", nargs="+")
@@ -543,15 +628,22 @@ def main():
             prepare = {"height": meta["height"], "pad": meta["pad"], "stride": None}
             if a.binarise:
                 prepare["binarise"] = a.binarise
+            if meta.get("channels") == 3:
+                prepare["colour"] = True                 # kraken's colour lines (PP-OCRv6)
             # the input px an output column covers: the width a column of output stands for, at a wide line
             prepare["stride"] = round(1500 / np.load(t / "y1500.npy").shape[3])
             how = {"kind": "ctc", "layout": "NC1T", "blank": 0, "normal": meta["normal"]}
+            bd = bidi_data(chars)
+            if bd:
+                how["bidi"] = bd
+            if (bd or meta.get("channels") == 3 or a.shared or a.order == "xycut-rl") and a.pipeline < 6:
+                raise SystemExit("[adapt] a pack read in colour as kraken does, in display order, from the right or with a shared recogniser needs --pipeline 6")
             source = {"name": a.name, "homepage": a.homepage, "url": a.url, "sha256": sha256(a.model), "licence": a.licence,
                       "credit": a.credit, "format": "kraken " + Path(a.model).suffix.lstrip("."),
                       "converted": f"traced with kraken, exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
-            card = {"vgsl": meta["spec"], "accuracy": meta["accuracy"], "classes": len(chars) + 1}
+            card = {("architecture" if Path(a.model).suffix == ".safetensors" else "vgsl"): meta["spec"], "accuracy": meta["accuracy"], "classes": len(chars) + 1}
             d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card,
-                              seg_from=a.segmenter_from, page_height=a.page_height, pipeline=a.pipeline)
+                              seg_from=a.segmenter_from, page_height=a.page_height, pipeline=a.pipeline, shared=a.shared, order=a.order)
         from . import site as S
         S.write_index(Path(a.site))
         S.write_docs(Path(a.site))

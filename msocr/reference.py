@@ -88,11 +88,29 @@ def recogniser_input(crop, recipe=None):
     on CATMuS test lines the difference costs 0.03-0.19 points of CER); `binarise` t makes the grey line black (under t)
     and white first, as a model trained on binarised lines saw them (CHAT, t 128).
 
+    A recipe with `colour` takes the line in colour as kraken takes it for PP-OCRv6: the grey line's scaling, padding
+    and ink-high values, in each of R, G and B.
+
     A recipe with `channels` ("BGR" or "RGB") takes the line in colour, resized to `width` x `height` whatever its
     proportions, with the filter `resize` (bilinear, or bicubic as NDL's PARSeq: PIL's default), each value v / 255,
     or 2 (v / 255 - 0.5) where `scale` is "pm1": (1, 3, height, width), as NDL's parseq.py makes it (its column already
     turned by the cut, as its ROTATE_90 turns it)."""
     r = recipe or {}
+    if r.get("colour"):
+        # kraken's colour lines (PP-OCRv6): RGB, scaled to the height as a grey line is (its width in proportion), each
+        # value 1 - v / 255 (ink high), `pad` px of white (0) each side: (1, 3, height, width)
+        h = r["height"]
+        stride = r.get("stride", P["recogniser"]["stride"])
+        rgb = crop[..., :3] if crop.ndim == 3 else np.repeat(crop[..., None], 3, axis=2)
+        im = Image.fromarray(np.ascontiguousarray(rgb))
+        w = max(stride * 2, round(im.size[0] * h / im.size[1]))
+        # (bilinear, held to Manuscribe's JavaScript; kraken's Lanczos read RASAM's lines no better, 0.1 points either way)
+        im = im.resize((w, h), Image.BILINEAR)
+        x = 1.0 - np.asarray(im, dtype=np.float32).transpose(2, 0, 1) / 255.0
+        pad = r.get("pad", 0)
+        if pad:
+            x = np.pad(x, ((0, 0), (0, 0), (pad, pad)))
+        return x[None]
     if r.get("channels") in ("BGR", "RGB"):
         a = recogniser_image(crop, r)
         if r["channels"] == "BGR":
@@ -135,7 +153,8 @@ def output_logits(y, how=None):
 def decode(logits, chars, how=None):
     """Greedy CTC: the best class in every column, repeats and blanks dropped (the blank is class 0, or the one `how`
     names; the classes after it are the characters); confidence = mean probability of the classes kept, in percent.
-    A model whose letters come decomposed (`normal` NFD, as kraken's) is read in Manuscribe's composed form."""
+    A model whose letters come decomposed (`normal` NFD, as kraken's) is read in Manuscribe's composed form; one whose
+    output is in display order (`bidi`, kraken's) is put in logical order first."""
     import unicodedata
     blank = (how or {}).get("blank", 0)
     z = logits - logits.max(axis=-1, keepdims=True)
@@ -157,6 +176,12 @@ def decode(logits, chars, how=None):
             conf.append(p)
         prev = v
     text = "".join(out)
+    if (how or {}).get("bidi"):
+        # the model reads a line from left to right as it lies on the page (display order); kraken puts what it read
+        # into the order it is read in by the Unicode bidirectional algorithm (rpred's bidi_reordering, on by default),
+        # before the decomposed letters are composed: an Arabic or Hebrew line comes out right to left
+        from kraken.lib.bidi import get_display
+        text = get_display(text)
     if (how or {}).get("normal") == "NFD":
         text = unicodedata.normalize("NFC", text)
     return text, 100 * (sum(conf) / len(conf) if conf else 0.0)
@@ -179,10 +204,11 @@ def run_page(page, layout, segmenter, recogniser, chars, lm=None, recipe=None, h
     g = grey(page)
     x, s, w = segmenter_input(g, img_h)
     pb, pu, pd = maps(segmenter(x)[0], w)
-    if seg and seg.get("order") == "xycut":
-        # a codex: the pieces in reading order (columns.piece_rows), one block, each cut with its band
+    if seg and seg.get("order") in ("xycut", "xycut-rl"):
+        # a codex: the pieces in reading order (columns.piece_rows; xycut-rl, its columns from the right), one block,
+        # each cut with its band
         out = []
-        for r in columns.piece_rows(lines(pb, pu, pd, s), g):
+        for r in columns.piece_rows(lines(pb, pu, pd, s), g, rtl=seg.get("order") == "xycut-rl"):
             crop = linecut.cut_line(page, r["baseline"], *r["band"])
             text, conf = decode(output_logits(recogniser(recogniser_input(crop, recipe)), how), chars, how)
             out.append(dict(r, text=text, conf=conf))

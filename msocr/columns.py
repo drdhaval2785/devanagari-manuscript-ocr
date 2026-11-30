@@ -24,7 +24,7 @@ line pieces (tseg.vectorize) put in reading order by the same XY-cut, rather tha
 HTR-United's Latin pages, 30 November 2026: 37 % CER against 9 %):
     piece_band(piece) -> (above, below)   from its outline: the farthest it reaches above and below its baseline
     split_gutters(pieces, bands, g)       the pieces cut where they cross a gutter between columns
-    piece_rows(pieces, g) -> [{baseline, outline, band}]   the pieces in reading order, those that carry on one
+    piece_rows(pieces, g, rtl) -> [{baseline, outline, band}]   the pieces in reading order, those that carry on one
                                           another's baseline joined
 
 The reading order is NDL's, ported from ndlkotenocr-lite (src/reading_order/xy_cut/block_xy_cut.py, `solve`, and
@@ -180,7 +180,7 @@ def _leaves(node, out):
     return out
 
 
-def _sort(node, b):
+def _sort(node, b, rtl=False):
     if node.line_idx:
         idx = node.line_idx
         w, h = b[idx, 2] - b[idx, 0], b[idx, 3] - b[idx, 1]
@@ -191,10 +191,11 @@ def _sort(node, b):
             node.line_idx = [idx[i] for i in perm]
     else:
         for c in node.children:
-            n, v = _sort(c, b)
+            n, v = _sort(c, b, rtl)
             node.num_lines += n
             node.num_vertical_lines += v
-        if node.is_x_split() and node.is_vertical():
+        # blocks side by side read from the right where the lines are vertical (NDL), or the script runs right to left
+        if node.is_x_split() and (node.is_vertical() or rtl):
             node.children = node.children[::-1]
     return node.num_lines, node.num_vertical_lines
 
@@ -208,8 +209,9 @@ def _rank(node, ranks, r=0):
     return r
 
 
-def ranks(boxes):
-    """NDL's solve: the rank of each box [x0, y0, x1, y1] in reading order"""
+def ranks(boxes, rtl=False):
+    """NDL's solve: the rank of each box [x0, y0, x1, y1] in reading order (rtl: a page written right to left, its
+    blocks side by side read from the right)"""
     if not len(boxes):
         return []
     b = _grid(np.array([bx[:4] for bx in boxes], dtype=np.int64))
@@ -224,7 +226,7 @@ def ranks(boxes):
         ov = _overlap(box, lb)
         j = int(np.nanargmax(ov)) if not np.isnan(ov).all() else 0
         leaves[j].line_idx.append(i)
-    _sort(root, b)
+    _sort(root, b, rtl)
     out = [-1] * len(boxes)
     _rank(root, out)
     return out
@@ -383,29 +385,38 @@ def split_gutters(pieces, bands, g):
     return out_p, out_b
 
 
-def piece_rows(pieces, g):
+def piece_rows(pieces, g, rtl=False):
     """The segmenter's pieces (tseg.vectorize, in page px; g the grey page) as a codex's lines: each with its band,
     cut at the gutters, their boxes put in NDL's reading order (ranks), a piece joined to the one before it where it
     carries on its baseline (it starts at most a fifth of a line height back from where that ends and at most four line
     heights on, within 0.4 of the band above its baseline of the same height) -> [{baseline, outline, band}], the
-    outline the band about the baseline"""
+    outline the band about the baseline. rtl: the columns read from the right (order xycut-rl); a row is still cut from
+    left to right as it lies"""
     if not pieces:
         return []
     bands = [piece_band(l) for l in pieces]
     pieces, bands = split_gutters(pieces, bands, g)
     pts = [l["boundary"] + l["baseline"] for l in pieces]
     boxes = [[int(min(q[0] for q in p)), int(min(q[1] for q in p)), int(max(q[0] for q in p)) + 1, int(max(q[1] for q in p)) + 1, 1.0] for p in pts]
-    r = ranks(boxes)
+    r = ranks(boxes, rtl)
     rows = []
     for i in sorted(range(len(pieces)), key=lambda i: r[i]):
         bl = sorted(pieces[i]["baseline"])
         a, b = bands[i]
         if rows:
             pbl, (pa, pb) = rows[-1]
-            gap = bl[0][0] - pbl[-1][0]
             lh = max(pa + pb, a + b)
-            if -0.2 * lh <= gap <= 4 * lh and abs(bl[0][1] - pbl[-1][1]) <= 0.4 * max(pa, a):
-                rows[-1] = (pbl + bl, (max(pa, a), max(pb, b)))
+
+            def carries(left, right):
+                # right carries on left's baseline: it starts at most a fifth of a line back from where left ends, at
+                # most four lines on, and level with it
+                gap = right[0][0] - left[-1][0]
+                return -0.2 * lh <= gap <= 4 * lh and abs(right[0][1] - left[-1][1]) <= 0.4 * max(pa, a)
+            # the next piece carries on the row to its right; on a page written right to left, first to its left (the
+            # baseline still joined from left to right)
+            joined = bl + pbl if rtl and carries(bl, pbl) else pbl + bl if carries(pbl, bl) else None
+            if joined:
+                rows[-1] = (joined, (max(pa, a), max(pb, b)))
                 continue
         rows.append((bl, (a, b)))
     return [{"baseline": bl, "band": [a, b], "outline": [[x, y - a] for x, y in bl] + [[x, y + b] for x, y in bl[::-1]]} for bl, (a, b) in rows]
