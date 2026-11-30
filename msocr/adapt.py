@@ -139,8 +139,11 @@ def kraken7_model(path):
         bb.forward = types.MethodType(lambda self, x: F.avg_pool2d(body(self, x), kernel_size=(h, 2)), bb)
     md = m.user_metadata or {}
     acc = md.get("accuracy") or []
-    meta = {"spec": f"{type(m).__name__} {getattr(m, 'variant', '')}".strip(), "height": m.input[2], "channels": m.input[1],
-            "pad": 16, "normal": "NFD", "accuracy": acc[-1][1] if acc and isinstance(acc[-1], (list, tuple)) else None}
+    # (PP-OCRv6 learned its lines decomposed, NFD; another kraken 7 model as its metadata says, else as it writes)
+    normal = (md.get("hyper_params") or {}).get("normalization") or ("NFD" if type(m).__name__ == "PPOCRv6Model" else "NFC")
+    spec = getattr(m, "spec", None) if type(m).__name__ == "TorchVGSLModel" else f"{type(m).__name__} {getattr(m, 'variant', '')}".strip()
+    meta = {"spec": spec, "height": m.input[2], "channels": m.input[1],
+            "pad": 16, "normal": normal, "accuracy": acc[-1][1] if acc and isinstance(acc[-1], (list, tuple)) else None}
     return m, chars, meta
 
 
@@ -159,7 +162,13 @@ def kraken_to_onnx(path, onnx_path, work):
             return self.nn(x, None)[0]
 
     w = Wrap(m.nn).eval()
-    H, C = meta["height"], meta.get("channels", 1)
+    return chars, meta, trace_export(w, meta["height"], meta.get("channels", 1), onnx_path, work)
+
+
+def trace_export(w, H, C, onnx_path, work, t_axis=3):
+    """trace the network w (input (1, C, H, width)) here, export the trace in .venv-onnx, and compare ONNX Runtime with
+    the traced network at three widths -> the largest difference; t_axis: the output's axis that runs with the width"""
+    import torch
     torch.manual_seed(0)
     # an odd width as well: a padding worked out from the width at the trace would be fixed there and show at another
     xs = {W: torch.rand(1, C, H, W) for W in (640, 1001, 1500)}
@@ -174,7 +183,7 @@ def kraken_to_onnx(path, onnx_path, work):
         "w, out = sys.argv[1], sys.argv[2]\n"
         "ts = torch.jit.load(w + '/model.ts')\n"
         "x = torch.from_numpy(np.load(w + '/x640.npy'))\n"
-        "torch.onnx.export(ts, (x,), out, input_names=['x'], output_names=['y'], dynamic_axes={'x': {3: 'w'}, 'y': {3: 't'}}, opset_version=17, dynamo=False)\n"
+        "torch.onnx.export(ts, (x,), out, input_names=['x'], output_names=['y'], dynamic_axes={'x': {3: 'w'}, 'y': {%d: 't'}}, opset_version=17, dynamo=False)\n" % t_axis +
         "s = ort.InferenceSession(out, providers=['CPUExecutionProvider'])\n"
         "d = 0.0\n"
         "for W in (640, 1001, 1500):\n"
@@ -188,7 +197,54 @@ def kraken_to_onnx(path, onnx_path, work):
     diff = float(r.stdout.strip().splitlines()[-1])
     if diff > 1e-3:
         raise SystemExit(f"[adapt] the ONNX file differs from the model by {diff}: not kept")
-    return chars, meta, diff
+    return diff
+
+
+# ---------------------------------------------------------------- a PyLaia-style CRNN (Rabus's Slavonic models)
+
+def crnn_model(path, config, symbols):
+    """Achim Rabus's CRNN-CTC models (Hugging Face achimrabus/crnn-ctc-*, Apache-2.0): Puigcerver's (2017) network,
+    convolutions of 3 x 3 (batch norm, leaky ReLU 0.2, a 2 x 2 max pool where the config's poolsize is not 0), the
+    column of features into a bidirectional LSTM, a linear layer, log-softmax; grey lines 128 px high, each value
+    2 (v / 255 - 0.5), ink low, unpadded. Built here from model_config.json, so that its weights load as they were
+    saved (the checkpoint read weights_only: no code in it is run) -> (network giving (1, T, C), characters, meta)"""
+    import torch
+    import torch.nn as nn
+    cfg = json.loads(Path(config).read_text(encoding="utf-8"))
+    ck = torch.load(str(path), map_location="cpu", weights_only=True)
+    sd = ck.get("model_state_dict", ck.get("state_dict", ck)) if isinstance(ck, dict) else ck
+    H, filters, pools = cfg["img_height"], cfg["cnn_filters"], cfg["cnn_poolsize"]
+    layers, c_in = [], 1
+    for c_out, pool in zip(filters, pools):
+        layers += [nn.Conv2d(c_in, c_out, 3, padding=1), nn.BatchNorm2d(c_out), nn.LeakyReLU(0.2)]
+        if pool > 0:
+            layers.append(nn.MaxPool2d(2, 2))
+        c_in = c_out
+    h_out = H // 2 ** sum(1 for q in pools if q > 0)
+    n_classes = sd["fc.weight"].shape[0]
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cnn = nn.Sequential(*layers)
+            self.rnn = nn.LSTM(filters[-1] * h_out, cfg["rnn_hidden"], num_layers=cfg["rnn_layers"], bidirectional=True)
+            self.fc = nn.Linear(2 * cfg["rnn_hidden"], n_classes)
+
+        def forward(self, x):
+            f = self.cnn(x)                                          # (1, C, h, T)
+            f = f.permute(3, 0, 1, 2).reshape(f.shape[3], f.shape[0], f.shape[1] * f.shape[2])
+            y = torch.log_softmax(self.fc(self.rnn(f)[0]), dim=2)    # (T, 1, classes)
+            return y.permute(1, 0, 2)                                # (1, T, classes): Manuscribe's NTC
+    net = Net()
+    net.load_state_dict({k: v for k, v in sd.items()}, strict=True)
+    net.eval()
+    syms = [l.rstrip("\n\r") for l in Path(symbols).read_text(encoding="utf-8").splitlines() if l.rstrip("\n\r")]
+    if syms and syms[0] == "<ctc>":
+        syms = syms[1:]
+    chars = [" " if c.lower() == "<space>" else c for c in syms]
+    if len(chars) + 1 != n_classes:
+        raise SystemExit(f"[adapt] {symbols}: {len(chars)} symbols for {n_classes} classes (the blank first)")
+    return net, chars, {"height": H, "channels": 1, "pad": 0, "normal": "NFC", "spec": f"CRNN {filters} {pools}, BiLSTM {cfg['rnn_layers']}x{cfg['rnn_hidden']}"}
 
 
 # ---------------------------------------------------------------- a pack
@@ -217,7 +273,7 @@ def bidi_data(chars):
             "mirrored": {str(cp): MIRRORED[cp] for cp in cps if cp in MIRRORED}}
 
 
-def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3, shared=None, order=None):
+def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3, shared=None, order=None, fetch=None):
     """an adapted pack in site/packs/<pid>/: the recogniser and its characters, Manuscribe's segmenter and pipeline.json,
     or those of the adapted pack seg_from (NDL's line detector, which Manuscribe fetches from NDL: not copied here). With
     `shared` the recogniser is kept once for the packs that read with it, in site/shared/<shared>/, and the manifest's
@@ -225,7 +281,16 @@ def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, 
     d = site / "packs" / pid
     d.mkdir(parents=True, exist_ok=True)
     src_dir, src = (site / "packs" / seg_from, json.loads((site / "packs" / seg_from / "manifest.json").read_text(encoding="utf-8"))) if seg_from else own_pack(site)
-    if shared:
+    if fetch:
+        # a model its makers publish as ONNX: fetched by Manuscribe from them (`fetch`, at a fixed commit), not copied
+        # to the site; kept in data/outside/<pack>/ for the fixtures and the measures
+        keep = DATA / "outside" / pid
+        keep.mkdir(parents=True, exist_ok=True)
+        if Path(recogniser_file).resolve() != (keep / "recogniser.onnx").resolve():
+            shutil.copyfile(recogniser_file, keep / "recogniser.onnx")
+        rec_path = keep / "recogniser.onnx"
+        (d / "recogniser.onnx").unlink(missing_ok=True)
+    elif shared:
         sd = site / "shared" / shared
         sd.mkdir(parents=True, exist_ok=True)
         if not (sd / "recogniser.onnx").exists() or sha256(sd / "recogniser.onnx") != sha256(recogniser_file):
@@ -253,6 +318,8 @@ def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, 
            "prepare": prepare, "decode": how, "source": source, "card": card}
     if shared:
         rec["fetch"] = f"../../shared/{shared}/recogniser.onnx"
+    if fetch:
+        rec["fetch"] = fetch
     m = {"pack": pid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "origin": "adapted", "script": script,
          "pipeline_version": pipeline, "spacer_version": None, "runtime": "ONNX Runtime (Web 1.31.1)",
          "needs": {"runtime": RUNTIME, "pipeline_version": pipeline},
@@ -274,12 +341,15 @@ def read_lines(parquets, n):
     from PIL import Image
     out = []
     for f in parquets:
-        for r in pq.read_table(f, columns=["text", "im"]).slice(0, n).to_pylist():
-            out.append((Image.open(io.BytesIO(r["im"]["bytes"])).convert("RGB"), r["text"]))
+        col = "im" if "im" in pq.read_schema(f).names else "image"          # (CATMuS's column, or Hugging Face's)
+        for r in pq.read_table(f, columns=["text", col]).slice(0, n).to_pylist():
+            out.append((Image.open(io.BytesIO(r[col]["bytes"])).convert("RGB"), r["text"]))
     return out
 
 
-def fixtures(pack_dir, parquets, n):
+def fixtures(pack_dir, parquets, n, letters=None, visual=False):
+    """line fixtures from parquet files of line images and their text; `letters` the converter's --map, applied to the
+    text as to the pack's letters; `visual`: a text kept in display order (samaritan_v1), put in logical order"""
     from . import reference as R
     import unicodedata
     import onnxruntime as ort
@@ -287,22 +357,30 @@ def fixtures(pack_dir, parquets, n):
     m = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
     rec = m["models"]["recogniser"]
     chars = json.loads((pack_dir / rec["chars"]).read_text(encoding="utf-8"))
-    s = ort.InferenceSession(str(pack_dir / rec["file"]), providers=["CPUExecutionProvider"])
+    s = ort.InferenceSession(str(model_file(pack_dir, m, "recogniser")), providers=["CPUExecutionProvider"])
     out = DATA / "fixtures" / "adapted" / m["pack"]
     if out.exists():
         shutil.rmtree(out)
     (out / "lines").mkdir(parents=True)
     meta = []
+    mp = json.loads(Path(letters).read_text(encoding="utf-8")) if letters else {}
     for k, (im, truth) in enumerate(read_lines(parquets, n)):
+        truth = "".join(mp.get(c, c) for c in truth)
+        if visual:
+            from kraken.lib.bidi import get_display
+            truth = get_display(truth)
         im.save(out / "lines" / f"{k}.png")
         crop = np.asarray(im)
         x = R.recogniser_input(crop, rec["prepare"])
-        y = s.run(None, {"x": x})[0]
+        y = s.run(None, {s.get_inputs()[0].name: x})[0]
         text, conf = R.decode(R.output_logits(y, rec["decode"]), chars, rec["decode"])
         x.astype("<f4").tofile(out / f"{k}.x.f32")
         y.astype("<f4").tofile(out / f"{k}.y.f32")
         meta.append({"k": k, "text": text, "conf": conf, "truth": unicodedata.normalize("NFC", truth), "shape": list(x.shape), "y_shape": list(y.shape)})
-    (out / "lines.json").write_text(json.dumps({"pack": m["pack"], "lines": meta}, ensure_ascii=False, indent=1), encoding="utf-8")
+    # the reference's own error rate on these lines, which the app's test holds its reading to
+    from .pagegt import _lev
+    cer = sum(_lev(x["text"], x["truth"]) for x in meta) / max(1, sum(len(x["truth"]) for x in meta))
+    (out / "lines.json").write_text(json.dumps({"pack": m["pack"], "cer": cer, "lines": meta}, ensure_ascii=False, indent=1), encoding="utf-8")
     return out, meta
 
 
@@ -498,7 +576,9 @@ def codex_fixtures(pack_dir, m, images, page_height, crops=3):
             xi = R.recogniser_input(crop, rec["prepare"])
             pad = (rec["prepare"] or {}).get("pad", 0)
             # the line as the recogniser takes it, before its padding: grey, or in colour (kraken's colour recipe)
-            ready = np.round((1 - xi[0, :, :, pad:xi.shape[3] - pad]) * 255).astype(np.uint8)
+            core = xi[0, :, :, pad:xi.shape[3] - pad]
+            # (back to grey levels: ink high 1 - v / 255, or ink low 2 (v / 255 - 0.5) for Rabus's CRNN)
+            ready = np.round(((core + 1) / 2 if (rec["prepare"] or {}).get("scale") == "pm1" else 1 - core) * 255).astype(np.uint8)
             Image.fromarray(ready.transpose(1, 2, 0) if ready.shape[0] == 3 else ready[0]).save(out / "lines" / f"{k}-{n}.png")
             yy = rs.run(None, {rs.get_inputs()[0].name: xi})[0]
             text, conf = R.decode(R.output_logits(yy, rec["decode"]), chars, rec["decode"])
@@ -577,12 +657,37 @@ def main():
     k.add_argument("--binarise", type=int, help="the grey line made black and white at this threshold first, as the model learned")
     k.add_argument("--page-height", type=int, help="the leaf's height a side is drawn at for this pack")
     k.add_argument("--pipeline", type=int, default=3, help="the pipeline version the pack needs (5 where it binarises, 6 in colour as kraken reads)")
+    k.add_argument("--map", help="a JSON file {letter: letter}: the model's letters written as others (Hebrew square letters as Samaritan)")
     k.add_argument("--shared", help="keep the recogniser once on the site, in shared/<this>/, for every pack reading with it")
     k.add_argument("--order", choices=["rows", "xycut", "xycut-rl"], help="the segmenter's reading order, where not that of the pack it comes from (xycut-rl: a codex written right to left)")
+    o = sub.add_parser("onnx", help="an outside recogniser already in ONNX, fetched from its makers")
+    o.add_argument("model", help="the ONNX file, as fetched")
+    o.add_argument("--fetch", required=True, help="its makers' address, at a fixed commit")
+    o.add_argument("--vocab", required=True, help="its vocabulary: {itos: [...], blank_id} or a list")
+    o.add_argument("--prepare", required=True, help="the recipe, as JSON")
+    o.add_argument("--decode", required=True, help="how its output is read, as JSON")
+    for x in ("--id", "--script", "--name", "--homepage", "--licence", "--credit", "--segmenter-from"):
+        o.add_argument(x, required=True)
+    o.add_argument("--site", default=str(SITE))
+    o.add_argument("--order", choices=["rows", "xycut", "xycut-rl"])
+    o.add_argument("--page-height", type=int)
+    c = sub.add_parser("crnn", help="a PyLaia-style CRNN-CTC checkpoint (Rabus's Church Slavonic and Glagolitic models)")
+    c.add_argument("model")
+    c.add_argument("--config", required=True)
+    c.add_argument("--symbols", required=True)
+    for x in ("--id", "--script", "--name", "--homepage", "--licence", "--credit"):
+        c.add_argument(x, required=True)
+    c.add_argument("--url", default=None)
+    c.add_argument("--site", default=str(SITE))
+    c.add_argument("--segmenter-from", required=True)
+    c.add_argument("--order", choices=["rows", "xycut", "xycut-rl"])
+    c.add_argument("--page-height", type=int)
     f = sub.add_parser("fixtures")
     f.add_argument("pack")
     f.add_argument("parquet", nargs="+")
     f.add_argument("--n", type=int, default=12)
+    f.add_argument("--map", help="the letter map the pack was converted with, applied to the text")
+    f.add_argument("--visual", action="store_true", help="the text is kept in display order: put it in logical order")
     nd = sub.add_parser("ndl")
     nd.add_argument("--version", required=True)
     nd.add_argument("--commit", required=True, help="the commit of ndl-lab/ndlkotenocr-lite whose files are fetched")
@@ -620,11 +725,61 @@ def main():
         out, pages = page_fixtures(a.pack, a.image, page_height=a.page_height)
         print(f"[adapt] {len(pages)} page fixtures, {sum(len(p['lines']) for p in pages)} lines, in {out}")
         return
+    if a.cmd == "onnx":
+        # an outside recogniser already in ONNX, with its own vocabulary and line preparation (ThaOCR's CRNN)
+        prepare, how = json.loads(a.prepare), json.loads(a.decode)
+        v = json.loads(Path(a.vocab).read_text(encoding="utf-8"))
+        itos = v["itos"] if isinstance(v, dict) else v
+        blank = v.get("blank_id", 0) if isinstance(v, dict) else 0
+        chars = [c for i, c in enumerate(itos) if i != blank]
+        bd = bidi_data(chars)
+        if bd:
+            how["bidi"] = bd
+        source = {"name": a.name, "homepage": a.homepage, "url": a.fetch, "sha256": sha256(a.model), "licence": a.licence,
+                  "credit": a.credit, "format": "ONNX", "converted": "none: the makers' ONNX file, fetched from them"}
+        card = {"classes": len(chars) + 1}
+        d, m = write_pack(Path(a.site), a.id, a.script, a.model, chars, prepare, how, source, a.licence, card,
+                          seg_from=a.segmenter_from, page_height=a.page_height, pipeline=6, order=a.order, fetch=a.fetch)
+        from . import site as S
+        S.write_index(Path(a.site))
+        S.write_docs(Path(a.site))
+        print(f"[adapt] {a.id}: {d} (recogniser fetched from {a.fetch}, {m['models']['recogniser']['bytes'] / 1e6:.1f} MB, {len(chars)} characters)")
+        return
+    if a.cmd == "crnn":
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            net, chars, meta = crnn_model(a.model, a.config, a.symbols)
+            onnx_path = t / "recogniser.onnx"
+            diff = trace_export(net, meta["height"], 1, onnx_path, t, t_axis=1)
+            stride = round(1500 / np.load(t / "y1500.npy").shape[1])
+            prepare = {"height": meta["height"], "pad": 0, "stride": stride, "scale": "pm1"}
+            how = {"kind": "ctc", "layout": "NTC", "blank": 0, "normal": "NFC"}
+            bd = bidi_data(chars)
+            if bd:
+                how["bidi"] = bd
+            source = {"name": a.name, "homepage": a.homepage, "url": a.url, "sha256": sha256(a.model), "licence": a.licence,
+                      "credit": a.credit, "format": "PyTorch checkpoint (CRNN-CTC)",
+                      "converted": f"built from its model_config.json and exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
+            card = {"architecture": meta["spec"], "classes": len(chars) + 1}
+            d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card,
+                              seg_from=a.segmenter_from, page_height=a.page_height, pipeline=6, order=a.order)
+        from . import site as S
+        S.write_index(Path(a.site))
+        S.write_docs(Path(a.site))
+        print(f"[adapt] {a.id}: {d} ({m['models']['recogniser']['bytes'] / 1e6:.1f} MB recogniser, {len(chars)} characters, height {meta['height']}, stride {stride}; max |Δ| {diff:.2g})")
+        return
     if a.cmd == "kraken":
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             onnx_path = t / "recogniser.onnx"
             chars, meta, diff = kraken_to_onnx(a.model, onnx_path, t)
+            mapped = None
+            if a.map:
+                # the model's letters written as others it stands for (the Samaritan model writes Hebrew square
+                # letters, final forms too, for the Samaritan letters on the page): its class list rewritten, nothing else
+                mp = json.loads(Path(a.map).read_text(encoding="utf-8"))
+                mapped = {c: mp[c] for c in chars if c in mp}
+                chars = [mp.get(c, c) for c in chars]
             prepare = {"height": meta["height"], "pad": meta["pad"], "stride": None}
             if a.binarise:
                 prepare["binarise"] = a.binarise
@@ -640,7 +795,8 @@ def main():
                 raise SystemExit("[adapt] a pack read in colour as kraken does, in display order, from the right or with a shared recogniser needs --pipeline 6")
             source = {"name": a.name, "homepage": a.homepage, "url": a.url, "sha256": sha256(a.model), "licence": a.licence,
                       "credit": a.credit, "format": "kraken " + Path(a.model).suffix.lstrip("."),
-                      "converted": f"traced with kraken, exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
+                      "converted": f"traced with kraken, exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"
+                      + (f"; its letters {''.join(mapped)} written as {''.join(mapped.values())}" if mapped else "")}
             card = {("architecture" if Path(a.model).suffix == ".safetensors" else "vgsl"): meta["spec"], "accuracy": meta["accuracy"], "classes": len(chars) + 1}
             d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card,
                               seg_from=a.segmenter_from, page_height=a.page_height, pipeline=a.pipeline, shared=a.shared, order=a.order)
@@ -650,7 +806,7 @@ def main():
         print(f"[adapt] {a.id}: {d} ({m['models']['recogniser']['bytes'] / 1e6:.1f} MB recogniser, {len(chars)} characters, "
               f"height {prepare['height']}, pad {prepare['pad']}, stride {prepare['stride']}; max |Δ| {diff:.2g})")
     else:
-        out, meta = fixtures(a.pack, a.parquet, a.n)
+        out, meta = fixtures(a.pack, a.parquet, a.n, a.map, a.visual)
         print(f"[adapt] {len(meta)} line fixtures in {out}")
 
 

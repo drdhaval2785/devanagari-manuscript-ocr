@@ -436,6 +436,14 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   PP-OCRv6 (small) for kraken by Benjamin Kiessling (ALMAnaCH, Inria Paris; Apache-2.0,
   https://doi.org/10.5281/zenodo.21788405), converted from kraken to ONNX and kept once, in `shared/ppocrv6-small/`,
   for every pack that reads with it; their segmenter is the Latin pack's, fetched from its folder.
+  adapted-ppocrv6-ethiopic-medium: Teodor Bors's fine-tune of PP-OCRv6 (medium) for Geʽez manuscripts (Apache-2.0,
+  https://doi.org/10.5281/zenodo.22757232). adapted-sinai-samaritan-v4: a kraken recogniser for Samaritan Pentateuch
+  manuscripts (MIT, https://doi.org/10.5281/zenodo.13814200), its Hebrew letters written as Samaritan.
+  adapted-rabus-crnn-glagolitic: Achim Rabus's CRNN-CTC for Croatian Glagolitic manuscripts (Apache-2.0,
+  https://huggingface.co/achimrabus/crnn-ctc-glagolitic), converted to ONNX. adapted-pndaza-burmese-kraken: pndaza's
+  Burmese Kraken OCR (CC BY 4.0, https://huggingface.co/pndaza/burmese-kraken-ocr), converted to ONNX.
+  adapted-thaocr-crnn-v3: ThaOCR's line recogniser for Khmer (Apache-2.0, https://huggingface.co/Thareah/ThaOCR-models),
+  not on this site but fetched by Manuscribe from ThaOCR's repository at a fixed version.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """

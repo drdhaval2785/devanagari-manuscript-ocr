@@ -128,8 +128,14 @@ def recogniser_input(crop, recipe=None):
         im = im.point(lambda v: 0 if v < t else 255)
     w = max(stride * 2, round(im.size[0] * h / im.size[1]))
     im = im.resize((w, h), Image.BILINEAR)
-    x = 1.0 - np.asarray(im, dtype=np.float32) / 255.0
     pad = r.get("pad", 0)
+    if r.get("scale") == "pm1":
+        # ink low, as Rabus's CRNN takes a line: 2 (v / 255 - 0.5), from -1 for black to 1 for white (its padding)
+        x = (2.0 * (np.asarray(im, dtype=np.float64) / 255.0 - 0.5)).astype(np.float32)
+        if pad:
+            x = np.pad(x, ((0, 0), (pad, pad)), constant_values=1.0)
+        return x[None, None]
+    x = 1.0 - np.asarray(im, dtype=np.float32) / 255.0
     if pad:
         x = np.pad(x, ((0, 0), (pad, pad)))          # white: 0 once the ink is high
     return x[None, None]
@@ -143,10 +149,13 @@ def recogniser_image(crop, recipe):
 
 
 def output_logits(y, how=None):
-    """A recogniser's output as (T, classes): Manuscribe's own give (1, T, C); kraken's (1, C, 1, T) (`layout` NC1T)."""
+    """A recogniser's output as (T, classes): Manuscribe's own give (1, T, C); kraken's (1, C, 1, T) (`layout` NC1T);
+    a CRNN whose time comes first (T, 1, C) (`layout` TNC: ThaOCR's)."""
     layout = (how or {}).get("layout", "NTC")
     if layout == "NC1T":
         return np.ascontiguousarray(y[0, :, 0, :].T)
+    if layout == "TNC":
+        return np.ascontiguousarray(y[:, 0, :])
     return y[0]
 
 
