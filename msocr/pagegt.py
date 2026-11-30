@@ -66,6 +66,12 @@ DATASETS = {
     # Greek (2026-11-30): Zenodo's zips, unpacked into data/outside/greek/<dir> (no repository)
     "eparchos": {"dir": "greek/eparchos", "title": "EPARCHOS (Greek minuscule, c. 1500-1530)", "url": "https://zenodo.org/records/4095301", "licence": "CC BY 4.0", "script": "grc-Grek"},
     "stavronikita53": {"dir": "greek/stav53", "title": "Stavronikita Monastery, Collection no. 53", "url": "https://zenodo.org/records/5595669", "licence": "CC BY 4.0", "script": "grc-Grek"},
+    # Hebrew cursive (2026-11-30): the Pinkas dataset (Kurar Barakat, El-Sana, Rabaev, ICDAR 2019), 30 sides of an
+    # early modern community record book in an Ashkenazi cursive hand, Hebrew and Western Yiddish; the owner's download,
+    # unpacked into data/outside/hebrew/pinkas; a box for each line, no baselines; its own split kept as the
+    # "manuscript" (test_set.txt: pages 132 to 134), so that its test sides are reported apart
+    "pinkas": {"dir": "hebrew/pinkas", "title": "The Pinkas Dataset (Ashkenazi cursive, Hebrew and Western Yiddish)", "url": "https://zenodo.org/records/3569694", "licence": "CC BY 4.0", "script": "he-Hebr",
+               "manuscript": lambda rel: "test" if re.match(r"Page 13[234]_", Path(rel).stem) else "train"},
 }
 # manuscripts always kept for the test: CATMuS's own test manuscripts (BnF lat. 7499, Montpellier H318, BnF lat. 10996),
 # whose lines its recogniser never learned from, so that a reading measured on them is fair
@@ -127,6 +133,36 @@ def read_alto(root):
     return size, fn, lines
 
 
+def _derived_baseline(box, k=0.75):
+    """a baseline for a line drawn only as its outline: three quarters of the way down the outline, column by column
+    (every 40 units), as a curve of the second degree fitted to those points, the columns an ascender or descender pulls
+    far off left out of a second fit; for a rectangle (EPARCHOS) the same straight line as before, for a sloping or bending
+    line drawn closely (Pinkas) a line that follows the writing"""
+    import numpy as np
+    xs = [q[0] for q in box]
+    x0, x1 = min(xs), max(xs)
+    n = max(2, min(64, int((x1 - x0) / 40) + 1))
+    cx, cy = [], []
+    for i in range(n):
+        x = x0 + (x1 - x0) * (i + 0.5) / n
+        ys = [ay + (by - ay) * (x - ax) / (bx - ax) for (ax, ay), (bx, by) in zip(box, box[1:] + box[:1]) if ax <= x < bx or bx <= x < ax]
+        if len(ys) >= 2:
+            cx.append(x)
+            cy.append(min(ys) + k * (max(ys) - min(ys)))
+    if len(cx) < 3:
+        ys = [q[1] for q in box]
+        y = min(ys) + k * (max(ys) - min(ys))
+        return [[x0, y], [x1, y]]
+    cx, cy = np.asarray(cx), np.asarray(cy)
+    deg = 2 if len(cx) >= 6 else 1
+    f = np.polyfit(cx, cy, deg)
+    r = np.abs(cy - np.polyval(f, cx))
+    keep = r <= max(2.5 * float(np.median(r)), 1.0)
+    if keep.sum() > deg + 2:
+        f = np.polyfit(cx[keep], cy[keep], deg)
+    return [[float(x), float(np.polyval(f, x))] for x in np.linspace(x0, x1, min(n, 12) + 1)]
+
+
 def read_page(root):
     """-> (declared size, image file name, [line]) of a PAGE XML file"""
     page = next((e for e in root.iter() if _local(e.tag) == "Page"), None)
@@ -148,11 +184,10 @@ def read_page(root):
             base = _pairs(bl.get("points")) if bl is not None else []
             derived = False
             if len(base) < 2 and len(box) >= 3:
-                # no baseline (EPARCHOS: a rectangle for each line): one across the box three quarters down, so that the
-                # line can be cut and read; such a page measures readings only, never trains a segmenter
-                xs, ys = [q[0] for q in box], [q[1] for q in box]
-                y = min(ys) + 0.75 * (max(ys) - min(ys))
-                base, derived = [[min(xs), y], [max(xs), y]], True
+                # no baseline (EPARCHOS: a rectangle for each line; Pinkas: each line's outline): one three quarters down
+                # the outline, so that the line can be cut and read; such a page measures readings only, never trains a
+                # segmenter
+                base, derived = _derived_baseline(box), True
             lines.append({"baseline": base, "boundary": box, "type": struct(l), "zone": zone,
                           "text": (te.text or "") if te is not None else "", **({"derived": True} if derived else {})})
     return size, fn, lines
@@ -378,12 +413,14 @@ def match(rows, truth, tol):
     return out, missed
 
 
-def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", limit=None, oracle=True, rows="manuscribe", only=None, page_height=None):
+def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", limit=None, oracle=True, rows="manuscribe", only=None, page_height=None, dump=None):
     """Each page read as Manuscribe reads it (the segmenter at `height`; its rows found as for a pothi, `rows`
     "manuscribe", or as for a codex, "xycut": columns.piece_rows; the cut, the pack's recogniser and its recipe), and,
     for comparison, its true lines cut and read the same way: CER against the true text (ChocoMufin's where there is
     one), by manuscript. A true line goes to the row that covers most of its baseline; a row covering several is read
-    against them joined (merged); lines no row covers are deleted, rows that cover none inserted."""
+    against them joined (merged); lines no row covers are deleted, rows that cover none inserted. `dump`: a JSON file
+    of every reading beside its truth ({"found": [{"page", "got", "want"}], "true": [...]}), to look at the errors
+    afterwards ("want" null for an inserted row, "got" null for a missed line)."""
     import unicodedata
     import warnings
     warnings.filterwarnings("ignore")
@@ -400,12 +437,14 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
     sess = ort.InferenceSession(str(model_file(pk, man, "recogniser")), providers=["CPUExecutionProvider"])
     name = sess.get_inputs()[0].name
     readf = lambda crop: R.decode(R.output_logits(sess.run(None, {name: R.recogniser_input(crop, rec["prepare"])})[0], rec["decode"]), chars, rec["decode"])[0]
-    nfc = lambda t: unicodedata.normalize("NFC", t or "").strip()
+    # runs of white space as one space: a few transcriptions break a line's text in two or type two spaces (Pinkas)
+    nfc = lambda t: " ".join(unicodedata.normalize("NFC", t or "").split())
     items = pages(script)[which]
     if only:
         items = [x for x in items if re.search(only, x[0])]
     items = items[:limit] if limit else items
     by = defaultdict(lambda: Counter())
+    log = {"found": [], "true": []}
     t0 = time.time()
     for done, (ms, stem, img, js) in enumerate(items):
         if done:
@@ -450,13 +489,16 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
             tis = sorted(m.get(ri, []), key=lambda ti: truth[ti]["baseline"][0][0])
             if not tis:
                 c["inserted"] += len(got)
+                log["found"].append({"page": stem, "got": got, "want": None})
                 continue
             if not any(texts[ti] for ti in tis):          # lines whose dataset gives no text (Rescribe's ALTO): not scored
                 continue
             want = " ".join(texts[ti] for ti in tis if texts[ti])
+            log["found"].append({"page": stem, "got": got, "want": want, "lines": len(tis)})
             c["errors"] += _lev(got, want)
             c["merged"] += len(tis) - 1
         c["deleted"] += sum(len(texts[ti]) for ti in missed)
+        log["found"] += [{"page": stem, "got": None, "want": texts[ti]} for ti in missed if texts[ti]]
         c["missed"] += len(missed)
         if oracle:
             med = (statistics.median([_band(t, (20, 8))[0] for t in truth]), statistics.median([_band(t, (20, 8))[1] for t in truth]))
@@ -465,7 +507,9 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
                     continue
                 a, b = _band(t, med)
                 bl = t["baseline"] if t["baseline"][0][0] <= t["baseline"][-1][0] else t["baseline"][::-1]
-                c["oracle_errors"] += _lev(nfc(readf(linecut.cut_line(page, bl, a, b))), want)
+                got = nfc(readf(linecut.cut_line(page, bl, a, b)))
+                log["true"].append({"page": stem, "got": got, "want": want})
+                c["oracle_errors"] += _lev(got, want)
     print(f"[pagegt] {Path(model).parent.name} at height {height}, rows by {rows}, read with {man['pack']}"
           + (f", pages drawn {page_height} px high" if page_height else "") + ": CER as found / on the true lines", flush=True)
     tot = Counter()
@@ -476,6 +520,9 @@ def read_pages(model, height, recogniser_pack, which="test", script="la-Latn", l
               f"(inserted {c['inserted']}) / true lines {100 * c['oracle_errors'] / max(1, c['chars']):5.1f} %")
     cer = (tot["errors"] + tot["deleted"] + tot["inserted"]) / max(1, tot["chars"])
     print(f"    all: {tot['lines']} lines, {tot['rows']} rows ({tot['merged']} merged, {tot['missed']} missed): CER {100 * cer:.1f} % / true lines {100 * tot['oracle_errors'] / max(1, tot['chars']):.1f} %")
+    if dump:
+        Path(dump).write_text(json.dumps(log, ensure_ascii=False, indent=0), encoding="utf-8")
+        print(f"[pagegt] readings written to {dump}")
 
 
 def main():
@@ -503,6 +550,7 @@ def main():
     s.add_argument("--rows", default="manuscribe", choices=["manuscribe", "xycut", "xycut-rl"])
     s.add_argument("--only", help="manuscripts whose name matches this (a regular expression)")
     s.add_argument("--page-height", type=int, help="draw each page this high first, as Manuscribe would")
+    s.add_argument("--dump", help="write every reading beside its truth to this JSON file")
     a = ap.parse_args()
     if a.cmd in ("fetch", "convert"):
         ids = a.ids or list(DATASETS)
@@ -510,7 +558,7 @@ def main():
     elif a.cmd == "list":
         listing(a.script)
     elif a.cmd == "read":
-        read_pages(a.model, a.height, a.pack, a.set, a.script, a.limit, not a.no_oracle, a.rows, a.only, a.page_height)
+        read_pages(a.model, a.height, a.pack, a.set, a.script, a.limit, not a.no_oracle, a.rows, a.only, a.page_height, a.dump)
     else:
         measure(a.model, a.height, a.set, a.script, a.limit)
 
