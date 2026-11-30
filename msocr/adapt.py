@@ -22,6 +22,18 @@ and the segmenter is Manuscribe's own (copied from its newest pack, the same fil
         stage fixtures for tests/t-recog-adapted.js: lines/<k>.png (the line image), <k>.x.f32 (recogniser_input with
         the pack's recipe), <k>.y.f32 (the ONNX output), and lines.json ({k, text, conf, truth, shape, y_shape})
 
+    .venv/bin/python -m msocr.adapt ndl --version 1.4.3 --commit <its commit> [--script ja-Jpan] [--site …]
+        NDL 古典籍OCR-Lite (National Diet Library, Japan; CC BY 4.0; already ONNX): a pack of pipeline version 4 whose
+        segmenter (`kind` "rtmdet-lines": RTMDet, a box for each line) and recogniser (PARSeq: `decode.kind` "parseq")
+        Manuscribe fetches from NDL's repository at that commit (`fetch`, GitHub's raw files answer a browser); the
+        site holds only the manifest, the characters (from NDL's NDLmoji.yaml) and pipeline.json. The files are kept
+        in data/outside/<pack>/ (for the fixtures and the tests).
+    .venv/bin/python -m msocr.adapt pages <pack folder> <page image>…
+        page fixtures for a pack whose segmenter finds boxes: pages/<k>.png, and in pages.json each page's detector
+        output, its boxes found and in reading order, and each line (its baseline, outline, band, text, and the
+        recogniser's best class, its logit and the log of its sum at every step); lines/<k>-<n>.png the line as the
+        recogniser takes it (resized, RGB), crops/<k>-<n>.png the cut of the first lines
+
 Kraken's preparation (kraken.lib.dataset.utils.ImageInputTransforms for a [1,H,0,1] model): grey, height H with the width
 in proportion (Lanczos), `pad` px of white each side, then max - x (1 - x with the white padding); its output is raw logits,
 (1, C, 1, T), class 0 the CTC blank. Measured on CATMuS test lines (CATMuS/medieval test/, 150 lines a manuscript), the
@@ -203,6 +215,149 @@ def fixtures(pack_dir, parquets, n):
     return out, meta
 
 
+# ---------------------------------------------------------------- NDL 古典籍OCR-Lite
+
+NDL = {"repo": "ndl-lab/ndlkotenocr-lite", "homepage": "https://github.com/ndl-lab/ndlkotenocr-lite",
+       "segmenter": "src/model/rtmdet-s-1280x1280.onnx", "recogniser": "src/model/parseq-ndl-32x384-tiny-10.onnx",
+       "chars": "src/config/NDLmoji.yaml"}
+NDL_CREDIT = ("National Diet Library, Japan (国立国会図書館): NDL古典籍OCR-Lite, trained on its classical Japanese and "
+              "Chinese books (和古書, 漢籍); line detection by RTMDet, reading by PARSeq, reading order by its XY-cut")
+# NDL's own preparation (src/rtmdet.py, src/parseq.py; ocr.py's thresholds), as Manuscribe repeats it: the page padded
+# with black to a square, resized to the network's 1024 with PIL's default filter (bicubic), BGR, less the mean, over
+# the deviation; boxes over 0.3, each made 2 % of its height longer at both ends; a line turned a quarter anticlockwise
+# where taller than wide, resized to 384 x 32 whatever its proportions (bicubic), BGR, 2 (v / 255 - 0.5)
+NDL_SEG_PREPARE = {"size": 1024, "pad": "square", "resize": "bicubic", "channels": "BGR",
+                   "mean": [103.53, 116.28, 123.675], "std": [57.375, 57.12, 58.395], "threshold": 0.3, "grow": 0.02}
+NDL_REC_PREPARE = {"height": 32, "width": 384, "channels": "BGR", "resize": "bicubic", "scale": "pm1"}
+# the leaf's height a side is drawn at for this pack: the detector sees the page at 1024 whatever it is drawn at, the
+# recogniser a column at 32 px across; NDL's sample scans (2048 px wide, the opening of a book about 1200 px high) read
+# the same at 1.3 times that size and less well at 0.8 times, so the side is drawn generously
+NDL_PAGE_HEIGHT = 1600
+
+
+def fetched(url, cache):
+    """the file at `url`, kept at `cache` (data/outside/…) once fetched"""
+    if not cache.exists():
+        import urllib.request
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        part = cache.with_name(cache.name + ".part")
+        with urllib.request.urlopen(url, timeout=900) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
+        part.rename(cache)
+    return cache
+
+
+def model_file(pack_dir, m, k):
+    """a pack's model file: in its folder, or, fetched from its source, in data/outside/<pack>/"""
+    name = m["models"][k]["file"]
+    for d in (Path(pack_dir), DATA / "outside" / m["pack"]):
+        if (d / name).exists():
+            return d / name
+    raise SystemExit(f"[adapt] {name} is neither in {pack_dir} nor in {DATA / 'outside' / m['pack']}")
+
+
+def ndl_pack(site, version, commit, script):
+    import onnxruntime as ort
+    import yaml
+    pid = f"adapted-ndl-kotenseki-lite-{version}"
+    raw = f"https://raw.githubusercontent.com/{NDL['repo']}/{commit}/"
+    cache = DATA / "outside" / pid
+    got = {k: fetched(raw + NDL[k], cache / Path(NDL[k]).name) for k in ("segmenter", "recogniser", "chars")}
+    chars = list(yaml.safe_load(got["chars"].read_text(encoding="utf-8"))["model"]["charset_train"])
+    # the networks as the manifest describes them
+    seg_s = ort.InferenceSession(str(got["segmenter"]), providers=["CPUExecutionProvider"])
+    rec_s = ort.InferenceSession(str(got["recogniser"]), providers=["CPUExecutionProvider"])
+    si, ri, ro = seg_s.get_inputs()[0], rec_s.get_inputs()[0], rec_s.get_outputs()[0]
+    if list(si.shape[2:]) != [NDL_SEG_PREPARE["size"]] * 2:
+        raise SystemExit(f"[adapt] the detector takes {si.shape}, not a square of {NDL_SEG_PREPARE['size']}")
+    if list(ri.shape) != [1, 3, NDL_REC_PREPARE["height"], NDL_REC_PREPARE["width"]] or ro.shape[2] != len(chars) + 1:
+        raise SystemExit(f"[adapt] the recogniser takes {ri.shape} and gives {ro.shape}, for {len(chars)} characters")
+    d = site / "packs" / pid
+    d.mkdir(parents=True, exist_ok=True)
+    own_dir, own = own_pack(site)
+    shutil.copyfile(own_dir / "pipeline.json", d / "pipeline.json")
+    (d / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
+    files = {name: {"sha256": sha256(d / name), "bytes": (d / name).stat().st_size} for name in ("pipeline.json", "recogniser_chars.json")}
+    name = f"NDL古典籍OCR-Lite {version}"
+
+    def source(k):
+        return {"name": name, "homepage": NDL["homepage"], "url": raw + NDL[k], "sha256": sha256(got[k]), "licence": "CC BY 4.0",
+                "credit": NDL_CREDIT, "format": "ONNX", "converted": None, "commit": commit}
+    seg = {"file": got["segmenter"].name, "sha256": sha256(got["segmenter"]), "bytes": got["segmenter"].stat().st_size,
+           "fetch": raw + NDL["segmenter"], "kind": "rtmdet-lines", "licence": "CC BY 4.0", "run": name + " (RTMDet-s)",
+           "prepare": NDL_SEG_PREPARE,
+           "input": {"name": si.name, "dtype": "float32", "shape": list(si.shape),
+                     "meaning": "the page padded with black to a square at its bottom and right, resized to 1024 (bicubic), BGR, less the mean, over the deviation"},
+           "output": {"name": seg_s.get_outputs()[0].name, "dtype": "float32", "shape": [1, "n", 5],
+                      "meaning": "a box for each line (x0, y0, x1, y1 in the square of 1024) and its score, after non-maximum suppression"},
+           "source": source("segmenter")}
+    rec = {"file": got["recogniser"].name, "sha256": sha256(got["recogniser"]), "bytes": got["recogniser"].stat().st_size,
+           "fetch": raw + NDL["recogniser"], "chars": "recogniser_chars.json", "classes": len(chars) + 1, "licence": "CC BY 4.0",
+           "run": name + " (PARSeq tiny)", "prepare": NDL_REC_PREPARE, "decode": {"kind": "parseq", "layout": "NTC", "end": 0},
+           "input": {"name": ri.name, "dtype": "float32", "shape": list(ri.shape)},
+           "output": {"name": ro.name, "dtype": "float32", "shape": list(ro.shape),
+                      "meaning": "at each step the logits of the end (class 0) and of every character (class k + 1 is chars[k])"},
+           "source": source("recogniser"), "card": {"letters": ro.shape[1] - 1, "characters": len(chars)}}
+    m = {"pack": pid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "origin": "adapted", "script": script,
+         "pipeline_version": 4, "spacer_version": None, "runtime": "ONNX Runtime (Web 1.31.1)",
+         "needs": {"runtime": RUNTIME, "pipeline_version": 4},
+         "page_height": {"median": NDL_PAGE_HEIGHT, "about": "the height a side's leaf is drawn at for this pack, in px"},
+         "models": {"segmenter": seg, "recogniser": rec}, "files": files,
+         "licence": f"segmenter and recogniser CC BY 4.0 ({name}, National Diet Library, Japan)"}
+    from . import __version__
+    m["software"] = {"devanagari-manuscript-ocr": __version__}
+    (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+    return d, m
+
+
+def page_fixtures(pack_dir, images, crops=3):
+    from . import columns as C, linecut, reference as R
+    import onnxruntime as ort
+    from PIL import Image
+    pack_dir = Path(pack_dir)
+    m = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    seg, rec = m["models"]["segmenter"], m["models"]["recogniser"]
+    chars = json.loads((pack_dir / rec["chars"]).read_text(encoding="utf-8"))
+    ss = ort.InferenceSession(str(model_file(pack_dir, m, "segmenter")), providers=["CPUExecutionProvider"])
+    rs = ort.InferenceSession(str(model_file(pack_dir, m, "recogniser")), providers=["CPUExecutionProvider"])
+    out = DATA / "fixtures" / "adapted" / m["pack"]
+    if out.exists():
+        shutil.rmtree(out)
+    for sub in ("pages", "lines", "crops"):
+        (out / sub).mkdir(parents=True)
+    pages = []
+    for k, f in enumerate(images):
+        page = np.asarray(Image.open(f).convert("RGB"))
+        Image.fromarray(page).save(out / "pages" / f"{k}.png")
+        sq, mside = C.detector_image(page, seg["prepare"])
+        Image.fromarray(sq).save(out / "pages" / f"{k}.det.png")
+        x, _ = C.detector_input(page, seg["prepare"])
+        dets = ss.run(None, {ss.get_inputs()[0].name: x})[0]
+        dets.astype("<f4").tofile(out / "pages" / f"{k}.dets.f32")
+        boxes = C.found(dets, mside, seg["prepare"])
+        ordered = C.order(boxes)
+        h, w = page.shape[:2]
+        lines = []
+        for n, b in enumerate(ordered):
+            ln = C.line(b, w, h)
+            if ln is None:
+                continue
+            crop = linecut.cut_line(page, ln["baseline"], *ln["band"])
+            if len(lines) < crops:
+                Image.fromarray(crop).save(out / "crops" / f"{k}-{len(lines)}.png")
+            Image.fromarray(R.recogniser_image(crop, rec["prepare"])).save(out / "lines" / f"{k}-{len(lines)}.png")
+            y = rs.run(None, {rs.get_inputs()[0].name: R.recogniser_input(crop, rec["prepare"])})[0]
+            lg = R.output_logits(y, rec["decode"]).astype(np.float64)
+            mx = lg.max(-1)
+            steps = [[int(a), float(b), float(c)] for a, b, c in zip(lg.argmax(-1), mx, mx + np.log(np.exp(lg - mx[:, None]).sum(-1)))]
+            text, conf = R.decode(R.output_logits(y, rec["decode"]), chars, rec["decode"])
+            lines.append(dict(ln, n=len(lines), box=b, text=text, conf=conf, crop=list(crop.shape), steps=steps))
+        pages.append({"k": k, "source": Path(f).name, "size": [w, h], "m": mside, "dets": list(dets.shape),
+                      "found": boxes, "order": ordered, "lines": lines})
+    (out / "pages.json").write_text(json.dumps({"pack": m["pack"], "pages": pages}, ensure_ascii=False), encoding="utf-8")
+    return out, pages
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -216,7 +371,27 @@ def main():
     f.add_argument("pack")
     f.add_argument("parquet", nargs="+")
     f.add_argument("--n", type=int, default=12)
+    nd = sub.add_parser("ndl")
+    nd.add_argument("--version", required=True)
+    nd.add_argument("--commit", required=True, help="the commit of ndl-lab/ndlkotenocr-lite whose files are fetched")
+    nd.add_argument("--script", default="ja-Jpan")
+    nd.add_argument("--site", default=str(SITE))
+    pg = sub.add_parser("pages")
+    pg.add_argument("pack")
+    pg.add_argument("image", nargs="+")
     a = ap.parse_args()
+    if a.cmd == "ndl":
+        d, m = ndl_pack(Path(a.site), a.version, a.commit, a.script)
+        from . import site as S
+        S.write_index(Path(a.site))
+        S.write_docs(Path(a.site))
+        print(f"[adapt] {m['pack']}: {d} (fetched from NDL: segmenter {m['models']['segmenter']['bytes'] / 1e6:.1f} MB, "
+              f"recogniser {m['models']['recogniser']['bytes'] / 1e6:.1f} MB, {m['models']['recogniser']['classes'] - 1} characters)")
+        return
+    if a.cmd == "pages":
+        out, pages = page_fixtures(a.pack, a.image)
+        print(f"[adapt] {len(pages)} page fixtures, {sum(len(p['lines']) for p in pages)} lines, in {out}")
+        return
     if a.cmd == "kraken":
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)

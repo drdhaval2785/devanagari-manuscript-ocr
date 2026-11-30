@@ -390,9 +390,12 @@ by stage fixtures. Made with devanagari-manuscript-ocr @VERSION@, for Manuscribe
 
 Packs for other scripts are outside models adapted for Manuscribe (`origin` "adapted" in the index; `python -m
 msocr.adapt`): a model someone else made and published, converted to ONNX where it was not, and read as its makers
-prepared their lines (the recogniser's `prepare` and `decode` in the manifest). Each keeps its source's licence, and its
-manifest names the source, its makers and where it was published; `index.json` gives each pack's language and script,
-and `latest_by_script` the newest of each.
+prepared their lines (the recogniser's `prepare` and `decode` in the manifest; a segmenter of another `kind`, such as
+NDL's line detector, with its own `prepare`). Each keeps its source's licence, and its manifest names the source, its
+makers and where it was published. A model already published in a form the browser runs is not copied here: its
+manifest's `fetch` gives the address Manuscribe fetches it from (the makers' own, at a fixed version), and its checksum,
+which Manuscribe checks as for any file of a pack. `index.json` gives each pack's language and script, and
+`latest_by_script` the newest of each.
 
 Licences: the models' weights as LICENSE.md and each pack's manifest say (from 27 November 2026 the segmenter, the
 recogniser and the language model CC BY-NC-SA 4.0, the word spacer CC BY-SA 4.0; earlier packs CC BY-SA 4.0 throughout;
@@ -420,7 +423,10 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
 - Adapted packs (`adapted-…`): the outside model keeps the licence its makers published it under, which its manifest
   states with its source, its makers and where it was published (for example adapted-catmus-medieval-1.6.0: CATMuS
   Medieval 1.6.0, CC BY 4.0, https://doi.org/10.5281/zenodo.15030337, converted from kraken to ONNX); the segmenter
-  and the parameters lent to it by Manuscribe's own pack keep theirs.
+  and the parameters lent to it by Manuscribe's own pack keep theirs. adapted-ndl-kotenseki-lite-1.4.3: NDL古典籍OCR-Lite
+  1.4.3 by the National Diet Library, Japan, CC BY 4.0, https://github.com/ndl-lab/ndlkotenocr-lite; its line detector
+  and recogniser are not on this site but fetched by Manuscribe from NDL's repository, and only its manifest, its list
+  of characters (from NDL's NDLmoji.yaml) and the pipeline's parameters are here.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """
