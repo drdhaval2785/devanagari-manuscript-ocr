@@ -158,25 +158,29 @@ def own_pack(site):
     return d, json.loads((d / "manifest.json").read_text(encoding="utf-8"))
 
 
-def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card):
-    """an adapted pack in site/packs/<pid>/: the recogniser and its characters, Manuscribe's segmenter and pipeline.json"""
+def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3):
+    """an adapted pack in site/packs/<pid>/: the recogniser and its characters, Manuscribe's segmenter and pipeline.json,
+    or those of the adapted pack seg_from (NDL's line detector, which Manuscribe fetches from NDL: not copied here)"""
     d = site / "packs" / pid
     d.mkdir(parents=True, exist_ok=True)
-    own_dir, own = own_pack(site)
+    src_dir, src = (site / "packs" / seg_from, json.loads((site / "packs" / seg_from / "manifest.json").read_text(encoding="utf-8"))) if seg_from else own_pack(site)
     shutil.copyfile(recogniser_file, d / "recogniser.onnx")
     (d / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
-    seg = dict(own["models"]["segmenter"])
-    shutil.copyfile(own_dir / seg["file"], d / seg["file"])
-    shutil.copyfile(own_dir / "pipeline.json", d / "pipeline.json")
+    seg = dict(src["models"]["segmenter"])
+    if not seg.get("fetch"):
+        shutil.copyfile(src_dir / seg["file"], d / seg["file"])
+    shutil.copyfile(src_dir / "pipeline.json", d / "pipeline.json")
     files = {name: {"sha256": sha256(d / name), "bytes": (d / name).stat().st_size} for name in ("pipeline.json", "recogniser_chars.json")}
     rec = {"file": "recogniser.onnx", "sha256": sha256(d / "recogniser.onnx"), "bytes": (d / "recogniser.onnx").stat().st_size,
            "chars": "recogniser_chars.json", "classes": len(chars) + 1, "licence": licence, "run": source["name"],
            "prepare": prepare, "decode": how, "source": source, "card": card}
     m = {"pack": pid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "origin": "adapted", "script": script,
-         "pipeline_version": 3, "spacer_version": None, "runtime": "ONNX Runtime (Web 1.31.1)",
-         "needs": {"runtime": RUNTIME, "pipeline_version": 3},
+         "pipeline_version": pipeline, "spacer_version": None, "runtime": "ONNX Runtime (Web 1.31.1)",
+         "needs": {"runtime": RUNTIME, "pipeline_version": pipeline},
          "models": {"segmenter": seg, "recogniser": rec}, "files": files,
-         "licence": f"recogniser {licence} ({source['name']}); segmenter {seg.get('licence')} (Manuscribe's own)"}
+         "licence": f"recogniser {licence} ({source['name']}); segmenter {seg.get('licence')} ({seg.get('run') if seg_from else 'Manuscribe' + chr(39) + 's own'})"}
+    if page_height:
+        m["page_height"] = {"median": page_height, "about": "the height a side's leaf is drawn at for this pack, in px"}
     from . import __version__
     m["software"] = {"devanagari-manuscript-ocr": __version__}
     (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -459,8 +463,13 @@ def page_fixtures(pack_dir, images, crops=3, page_height=None):
             crop = linecut.cut_line(page, ln["baseline"], *ln["band"])
             if len(lines) < crops:
                 Image.fromarray(crop).save(out / "crops" / f"{k}-{len(lines)}.png")
-            Image.fromarray(R.recogniser_image(crop, rec["prepare"])).save(out / "lines" / f"{k}-{len(lines)}.png")
-            y = rs.run(None, {rs.get_inputs()[0].name: R.recogniser_input(crop, rec["prepare"])})[0]
+            xi = R.recogniser_input(crop, rec["prepare"])
+            if (rec["prepare"] or {}).get("channels"):
+                Image.fromarray(R.recogniser_image(crop, rec["prepare"])).save(out / "lines" / f"{k}-{len(lines)}.png")
+            else:                                   # a grey recipe (CHAT's): the line as resized, before its padding
+                pad = rec["prepare"].get("pad", 0)
+                Image.fromarray(np.round((1 - xi[0, 0, :, pad:xi.shape[3] - pad]) * 255).astype(np.uint8)).save(out / "lines" / f"{k}-{len(lines)}.png")
+            y = rs.run(None, {rs.get_inputs()[0].name: xi})[0]
             lg = R.output_logits(y, rec["decode"]).astype(np.float64)
             mx = lg.max(-1)
             steps = [[int(a), float(b), float(c)] for a, b, c in zip(lg.argmax(-1), mx, mx + np.log(np.exp(lg - mx[:, None]).sum(-1)))]
@@ -481,6 +490,10 @@ def main():
         k.add_argument(a, required=True)
     k.add_argument("--url", default=None, help="the model file's own download address, named in the manifest")
     k.add_argument("--site", default=str(SITE))
+    k.add_argument("--segmenter-from", help="an adapted pack whose segmenter the new pack takes (NDL's line detector)")
+    k.add_argument("--binarise", type=int, help="the grey line made black and white at this threshold first, as the model learned")
+    k.add_argument("--page-height", type=int, help="the leaf's height a side is drawn at for this pack")
+    k.add_argument("--pipeline", type=int, default=3, help="the pipeline version the pack needs (5 where it binarises)")
     f = sub.add_parser("fixtures")
     f.add_argument("pack")
     f.add_argument("parquet", nargs="+")
@@ -528,6 +541,8 @@ def main():
             onnx_path = t / "recogniser.onnx"
             chars, meta, diff = kraken_to_onnx(a.model, onnx_path, t)
             prepare = {"height": meta["height"], "pad": meta["pad"], "stride": None}
+            if a.binarise:
+                prepare["binarise"] = a.binarise
             # the input px an output column covers: the width a column of output stands for, at a wide line
             prepare["stride"] = round(1500 / np.load(t / "y1500.npy").shape[3])
             how = {"kind": "ctc", "layout": "NC1T", "blank": 0, "normal": meta["normal"]}
@@ -535,7 +550,8 @@ def main():
                       "credit": a.credit, "format": "kraken " + Path(a.model).suffix.lstrip("."),
                       "converted": f"traced with kraken, exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
             card = {"vgsl": meta["spec"], "accuracy": meta["accuracy"], "classes": len(chars) + 1}
-            d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card)
+            d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card,
+                              seg_from=a.segmenter_from, page_height=a.page_height, pipeline=a.pipeline)
         from . import site as S
         S.write_index(Path(a.site))
         S.write_docs(Path(a.site))

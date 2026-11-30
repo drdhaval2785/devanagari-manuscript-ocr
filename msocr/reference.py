@@ -85,7 +85,8 @@ def recogniser_input(crop, recipe=None):
     """The line image as the recogniser takes it. Manuscribe's own: grey, height 48, ink high. An adapted model's
     recipe (its manifest's `prepare`) names the height it was trained at and the white it was padded with on each side
     (kraken's 16 px); the resize is PIL's bilinear, held to Manuscribe's JavaScript (kraken resizes with Lanczos:
-    on CATMuS test lines the difference costs 0.03-0.19 points of CER).
+    on CATMuS test lines the difference costs 0.03-0.19 points of CER); `binarise` t makes the grey line black (under t)
+    and white first, as a model trained on binarised lines saw them (CHAT, t 128).
 
     A recipe with `channels` ("BGR" or "RGB") takes the line in colour, resized to `width` x `height` whatever its
     proportions, with the filter `resize` (bilinear, or bicubic as NDL's PARSeq: PIL's default), each value v / 255,
@@ -103,6 +104,10 @@ def recogniser_input(crop, recipe=None):
     h = r.get("height", P["recogniser"]["height"])
     stride = r.get("stride", P["recogniser"]["stride"])
     im = Image.fromarray(crop).convert("L")
+    if r.get("binarise"):
+        # a model trained on black and white lines (CHAT): grey under the threshold black, the rest white, before resizing
+        t = int(r["binarise"])
+        im = im.point(lambda v: 0 if v < t else 255)
     w = max(stride * 2, round(im.size[0] * h / im.size[1]))
     im = im.resize((w, h), Image.BILINEAR)
     x = 1.0 - np.asarray(im, dtype=np.float32) / 255.0

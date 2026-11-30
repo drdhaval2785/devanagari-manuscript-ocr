@@ -426,7 +426,9 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   and the parameters lent to it by Manuscribe's own pack keep theirs. adapted-ndl-kotenseki-lite-1.4.3: NDL古典籍OCR-Lite
   1.4.3 by the National Diet Library, Japan, CC BY 4.0, https://github.com/ndl-lab/ndlkotenocr-lite; its line detector
   and recogniser are not on this site but fetched by Manuscribe from NDL's repository, and only its manifest, its list
-  of characters (from NDL's NDLmoji.yaml) and the pipeline's parameters are here.
+  of characters (from NDL's NDLmoji.yaml) and the pipeline's parameters are here. adapted-chat-0: CHAT v0's recogniser
+  (Colin Brisson, Frédéric Constant, Marc Bui, Numerica Sinologica; CC BY-NC 4.0, https://github.com/colibrisson/CHAT_models),
+  converted from kraken to ONNX, with NDL's line detector (CC BY 4.0, fetched from NDL); not for commercial use.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """
