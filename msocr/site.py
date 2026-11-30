@@ -429,6 +429,9 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   of characters (from NDL's NDLmoji.yaml) and the pipeline's parameters are here. adapted-chat-0: CHAT v0's recogniser
   (Colin Brisson, Frédéric Constant, Marc Bui, Numerica Sinologica; CC BY-NC 4.0, https://github.com/colibrisson/CHAT_models),
   converted from kraken to ONNX, with NDL's line detector (CC BY 4.0, fetched from NDL); not for commercial use.
+  adapted-greekhtr-s9-12: GreekHTR's recogniser for Greek minuscule of the 9th–12th century (Annette von Stockhausen,
+  Berlin-Brandenburgische Akademie der Wissenschaften; CC BY-SA 4.0, https://doi.org/10.5281/zenodo.15838142),
+  converted from kraken to ONNX, so that a work made from it is shared alike; its segmenter is the Latin pack's.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """

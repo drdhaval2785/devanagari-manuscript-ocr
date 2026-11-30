@@ -56,6 +56,9 @@ DATASETS = {
     "eutyches": {"repo": "malamatenia/Eutyches", "title": "Eutyches", "licence": "CC BY 4.0", "script": "la-Latn"},
     "boccace": {"repo": "PSL-Chartes-HTR-Students/HN2021-Boccace", "title": "De la généalogie des dieux", "licence": "CC BY 4.0", "script": "la-Latn"},
     "iforal": {"repo": "Arch-W/iForal-Dataset", "title": "iForal", "licence": "CC BY 4.0", "script": "la-Latn"},
+    # Greek (2026-11-30): Zenodo's zips, unpacked into data/outside/greek/<dir> (no repository)
+    "eparchos": {"dir": "greek/eparchos", "title": "EPARCHOS (Greek minuscule, c. 1500-1530)", "url": "https://zenodo.org/records/4095301", "licence": "CC BY 4.0", "script": "grc-Grek"},
+    "stavronikita53": {"dir": "greek/stav53", "title": "Stavronikita Monastery, Collection no. 53", "url": "https://zenodo.org/records/5595669", "licence": "CC BY 4.0", "script": "grc-Grek"},
 }
 # manuscripts always kept for the test: CATMuS's own test manuscripts (BnF lat. 7499, Montpellier H318, BnF lat. 10996),
 # whose lines its recogniser never learned from, so that a reading measured on them is fair
@@ -70,12 +73,13 @@ def _hash(s):
 
 
 def clone_dir(did):
-    return SRC / DATASETS[did]["repo"].replace("/", "_")
+    ds = DATASETS[did]
+    return DATA / "outside" / ds["dir"] if "dir" in ds else SRC / ds["repo"].replace("/", "_")
 
 
 def fetch(ids):
     SRC.mkdir(parents=True, exist_ok=True)
-    for did in ids:
+    for did in [i for i in ids if "repo" in DATASETS[i]]:
         d = clone_dir(did)
         if not d.exists():
             subprocess.run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{DATASETS[did]['repo']}.git", str(d)], check=True)
@@ -133,8 +137,17 @@ def read_page(root):
             bl = next((p for p in l if _local(p.tag) == "Baseline"), None)
             co = next((p for p in l if _local(p.tag) == "Coords"), None)
             te = next((u for e in l if _local(e.tag) == "TextEquiv" for u in e if _local(u.tag) == "Unicode"), None)
-            lines.append({"baseline": _pairs(bl.get("points")) if bl is not None else [], "boundary": _pairs(co.get("points")) if co is not None else [],
-                          "type": struct(l), "zone": zone, "text": (te.text or "") if te is not None else ""})
+            box = _pairs(co.get("points")) if co is not None else []
+            base = _pairs(bl.get("points")) if bl is not None else []
+            derived = False
+            if len(base) < 2 and len(box) >= 3:
+                # no baseline (EPARCHOS: a rectangle for each line): one across the box three quarters down, so that the
+                # line can be cut and read; such a page measures readings only, never trains a segmenter
+                xs, ys = [q[0] for q in box], [q[1] for q in box]
+                y = min(ys) + 0.75 * (max(ys) - min(ys))
+                base, derived = [[min(xs), y], [max(xs), y]], True
+            lines.append({"baseline": base, "boundary": box, "type": struct(l), "zone": zone,
+                          "text": (te.text or "") if te is not None else "", **({"derived": True} if derived else {})})
     return size, fn, lines
 
 
@@ -223,8 +236,9 @@ def convert(ids):
                 why["no lines"] += 1
                 continue
             rel = xml.relative_to(src)
-            page = {"image": str(img.relative_to(SRC)), "size": [w, h], "dataset": did, "manuscript": manuscript_of(did, rel),
-                    "licence": ds["licence"], "xml": str(rel), "lines": good, "dropped": dict(dropped)}
+            page = {"image": str(img.relative_to(SRC)) if img.is_relative_to(SRC) else str(img), "size": [w, h], "dataset": did, "manuscript": manuscript_of(did, rel),
+                    "licence": ds["licence"], "xml": str(rel), "lines": good, "dropped": dict(dropped),
+                    **({"baselines_derived": True} if any(l.get("derived") for l in good) else {})}
             name = re.sub(r"[^\w.-]+", "_", str(rel.with_suffix("")))
             (out / f"{name}.json").write_text(json.dumps(page, ensure_ascii=False), encoding="utf-8")
             seen[img] = (out / f"{name}.json", page)
@@ -243,13 +257,17 @@ def pages(script="la-Latn"):
     for j in sorted((ROOT / script).glob("*/*.json")):
         p = json.loads(j.read_text(encoding="utf-8"))
         ms = p["manuscript"]
-        item = (ms, j.stem, SRC / p["image"], j)
+        if p.get("baselines_derived"):                  # readings only: measured on, never trained on
+            out["test"].append((ms, j.stem, SRC / p["image"] if not Path(p["image"]).is_absolute() else Path(p["image"]), j))
+            continue
+        item = (ms, j.stem, SRC / p["image"] if not Path(p["image"]).is_absolute() else Path(p["image"]), j)
         if ms in TEST or _hash("test:" + ms) % TEST_EVERY == 0:
             out["test"].append(item)
         elif _hash(f"{ms}/{j.stem}") % VAL_EVERY == 0:
             out["val"].append(item)
         else:
             out["train"].append(item)
+    out["all"] = out["train"] + out["val"] + out["test"]
     return out
 
 
@@ -325,13 +343,17 @@ def _band(line, others):
 
 
 def match(rows, truth, tol):
-    """each true line to the row covering most of its baseline (samples within tol px) -> {row index: [true index]}"""
+    """each true line to the row covering most of its baseline (samples within tol px) -> {row index: [true index]}; a
+    baseline derived from a line's box (EPARCHOS) is only a guess at where the writing stands, so a row within a quarter
+    of the box's height of it covers it"""
     from .tseg import _samples
     import numpy as np
     out, missed = defaultdict(list), []
     samples = [_samples([{"baseline": t["baseline"]}]) for t in truth]
     for ti, smp in enumerate(samples):
         best, bi = 0.0, None
+        t = truth[ti]
+        lt = max(tol, 0.25 * (max(q[1] for q in t["boundary"]) - min(q[1] for q in t["boundary"]))) if t.get("derived") else tol
         for ri, r in enumerate(rows):
             b = np.asarray(r, dtype=float)
             xs = b[:, 0]
@@ -339,7 +361,7 @@ def match(rows, truth, tol):
             if not inside.any():
                 continue
             ys = np.interp(smp[inside, 0], *zip(*sorted(zip(b[:, 0], b[:, 1]))))
-            cov = float((np.abs(ys - smp[inside, 1]) <= tol).sum()) / len(smp)
+            cov = float((np.abs(ys - smp[inside, 1]) <= lt).sum()) / len(smp)
             if cov > best:
                 best, bi = cov, ri
         if bi is not None and best >= 0.5:
