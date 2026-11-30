@@ -118,7 +118,11 @@ def recogniser_input(crop, recipe=None):
         x = a / 255.0
         if r.get("scale") == "pm1":
             x = 2.0 * (x - 0.5)
-        return x.transpose(2, 0, 1)[None].astype(np.float32)
+        x = x.transpose(2, 0, 1)
+        if r.get("min_width") and x.shape[2] < r["min_width"]:
+            # (PaddleOCR's line: padded on the right to its least width with `fill`, 0 once scaled: a mid grey)
+            x = np.pad(x, ((0, 0), (0, 0), (0, r["min_width"] - x.shape[2])), constant_values=r.get("fill", 0.0))
+        return x[None].astype(np.float32)
     h = r.get("height", P["recogniser"]["height"])
     stride = r.get("stride", P["recogniser"]["stride"])
     im = Image.fromarray(crop).convert("L")
@@ -127,7 +131,8 @@ def recogniser_input(crop, recipe=None):
         t = int(r["binarise"])
         im = im.point(lambda v: 0 if v < t else 255)
     w = max(stride * 2, round(im.size[0] * h / im.size[1]))
-    im = im.resize((w, h), Image.BILINEAR)
+    # (bilinear, or the filter the recipe names: EasyOCR's lines are resized bicubic)
+    im = im.resize((w, h), columns.FILTERS[r.get("resize", "bilinear")])
     pad = r.get("pad", 0)
     if r.get("scale") == "pm1":
         # ink low, as Rabus's CRNN takes a line: 2 (v / 255 - 0.5), from -1 for black to 1 for white (its padding)
@@ -142,10 +147,13 @@ def recogniser_input(crop, recipe=None):
 
 
 def recogniser_image(crop, recipe):
-    """a colour recipe's line, resized to its width and height, RGB uint8 (height, width, 3)"""
+    """a colour recipe's line, resized to its width and height (or, with no width, to its height and a width in
+    proportion, as PaddleOCR's), RGB uint8 (height, width, 3)"""
     rgb = crop[..., :3] if crop.ndim == 3 else np.repeat(crop[..., None], 3, axis=2)
     im = Image.fromarray(np.ascontiguousarray(rgb))
-    return np.asarray(im.resize((recipe["width"], recipe["height"]), columns.FILTERS[recipe.get("resize", "bilinear")]))
+    h = recipe["height"]
+    w = recipe.get("width") or max(recipe.get("stride", P["recogniser"]["stride"]) * 2, round(im.size[0] * h / im.size[1]))
+    return np.asarray(im.resize((w, h), columns.FILTERS[recipe.get("resize", "bilinear")]))
 
 
 def output_logits(y, how=None):
@@ -166,8 +174,11 @@ def decode(logits, chars, how=None):
     output is in display order (`bidi`, kraken's) is put in logical order first."""
     import unicodedata
     blank = (how or {}).get("blank", 0)
-    z = logits - logits.max(axis=-1, keepdims=True)
-    probs = np.exp(z) / np.exp(z).sum(axis=-1, keepdims=True)
+    if (how or {}).get("probs"):
+        probs = logits                                   # (an output already of probabilities: PaddleOCR's)
+    else:
+        z = logits - logits.max(axis=-1, keepdims=True)
+        probs = np.exp(z) / np.exp(z).sum(axis=-1, keepdims=True)
     best, idx = probs.max(-1), probs.argmax(-1)
     if (how or {}).get("kind") == "parseq":
         # an attention decoder: a letter at each step, up to the end (class 0); class k + 1 is chars[k]

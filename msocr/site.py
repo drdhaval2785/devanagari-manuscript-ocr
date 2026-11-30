@@ -444,6 +444,10 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   Burmese Kraken OCR (CC BY 4.0, https://huggingface.co/pndaza/burmese-kraken-ocr), converted to ONNX.
   adapted-thaocr-crnn-v3: ThaOCR's line recogniser for Khmer (Apache-2.0, https://huggingface.co/Thareah/ThaOCR-models),
   not on this site but fetched by Manuscribe from ThaOCR's repository at a fixed version.
+  adapted-paddle-ppocrv5-{ta,te,th,korean}: PaddleOCR's PP-OCRv5 recognisers for Tamil, Telugu, Thai and Korean
+  (PaddlePaddle, Apache-2.0, https://huggingface.co/PaddlePaddle), not on this site but fetched by Manuscribe from
+  PaddlePaddle's repositories at a fixed version. adapted-easyocr-kannada-g2: EasyOCR's Kannada recogniser (JaidedAI,
+  Apache-2.0, https://github.com/JaidedAI/EasyOCR), converted to ONNX.
 
 ONNX Runtime Web, in `runtime/`, is Microsoft's, under the MIT licence: see the LICENSE file beside it.
 """

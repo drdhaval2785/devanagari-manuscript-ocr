@@ -200,6 +200,51 @@ def trace_export(w, H, C, onnx_path, work, t_axis=3):
     return diff
 
 
+# ---------------------------------------------------------------- EasyOCR's recognisers
+
+def easyocr_model(path, config, key):
+    """EasyOCR's line recogniser `key` (bengali_g1, kannada_g2…: easyocr/config.py's recognition_models, read as data
+    by ast, nothing in it run): its network (msocr.easyocr_net, EasyOCR's own classes; first generation ResNet,
+    second VGG), sized from its weights (read weights_only), giving (1, T, C) logits -> (network, characters, meta).
+    Its lines: grey, 64 px high, resized bicubic, 2 (v / 255 - 0.5), ink low, as its recognizer prepares them"""
+    import ast
+    import torch
+    from . import easyocr_net as E
+    tree = ast.parse(Path(config).read_text(encoding="utf-8"))
+    # (only this entry's `characters`, a string literal; other entries build theirs with expressions)
+    entry = next(v for n in ast.walk(tree) if isinstance(n, ast.Dict)
+                 for k, v in zip(n.keys, n.values) if isinstance(k, ast.Constant) and k.value == key)
+    chars = list(next(ast.literal_eval(v) for k, v in zip(entry.keys, entry.values) if isinstance(k, ast.Constant) and k.value == "characters"))
+    sd = torch.load(str(path), map_location="cpu", weights_only=True)
+    sd = {k[len("module."):] if k.startswith("module.") else k: v for k, v in sd.items()}
+    hidden = sd["SequenceModeling.0.rnn.weight_hh_l0"].shape[1]
+    out_ch = sd["SequenceModeling.0.rnn.weight_ih_l0"].shape[1]
+    n_classes = sd["Prediction.weight"].shape[0]
+    if n_classes != len(chars) + 1:
+        raise SystemExit(f"[adapt] {key}: {len(chars)} characters for {n_classes} classes (the blank first)")
+    gen1 = any(k.startswith("FeatureExtraction.ConvNet.layer1") for k in sd)
+    net = (E.Model1 if gen1 else E.Model2)(1, out_ch, hidden, n_classes)
+    net.load_state_dict(sd, strict=True)
+    net.eval()
+
+    class MeanLast(torch.nn.Module):
+        # AdaptiveAvgPool2d((None, 1)) averages the last axis whole, which the ONNX exporter cannot write as such: the
+        # same as a mean over that axis
+        def forward(self, x):
+            return x.mean(dim=3, keepdim=True)
+    net.AdaptiveAvgPool = MeanLast()
+
+    class Wrap(torch.nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+
+        def forward(self, x):
+            return self.m(x, None)
+    return Wrap(net).eval(), chars, {"height": 64, "channels": 1, "pad": 0, "normal": "NFC",
+                                     "spec": f"EasyOCR {'generation 1 (ResNet)' if gen1 else 'generation 2 (VGG)'}, BiLSTM x2 {hidden}"}
+
+
 # ---------------------------------------------------------------- a PyLaia-style CRNN (Rabus's Slavonic models)
 
 def crnn_model(path, config, symbols):
@@ -660,6 +705,16 @@ def main():
     k.add_argument("--map", help="a JSON file {letter: letter}: the model's letters written as others (Hebrew square letters as Samaritan)")
     k.add_argument("--shared", help="keep the recogniser once on the site, in shared/<this>/, for every pack reading with it")
     k.add_argument("--order", choices=["rows", "xycut", "xycut-rl"], help="the segmenter's reading order, where not that of the pack it comes from (xycut-rl: a codex written right to left)")
+    e = sub.add_parser("easyocr", help="an EasyOCR line recogniser (its .pth and EasyOCR's config.py)")
+    e.add_argument("model")
+    e.add_argument("--config", required=True, help="EasyOCR's easyocr/config.py, read as data")
+    e.add_argument("--key", required=True, help="its entry in recognition_models (bengali_g1, kannada_g2…)")
+    for x in ("--id", "--script", "--name", "--homepage", "--licence", "--credit", "--segmenter-from"):
+        e.add_argument(x, required=True)
+    e.add_argument("--url", default=None)
+    e.add_argument("--site", default=str(SITE))
+    e.add_argument("--order", choices=["rows", "xycut", "xycut-rl"])
+    e.add_argument("--page-height", type=int)
     o = sub.add_parser("onnx", help="an outside recogniser already in ONNX, fetched from its makers")
     o.add_argument("model", help="the ONNX file, as fetched")
     o.add_argument("--fetch", required=True, help="its makers' address, at a fixed commit")
@@ -745,21 +800,24 @@ def main():
         S.write_docs(Path(a.site))
         print(f"[adapt] {a.id}: {d} (recogniser fetched from {a.fetch}, {m['models']['recogniser']['bytes'] / 1e6:.1f} MB, {len(chars)} characters)")
         return
-    if a.cmd == "crnn":
+    if a.cmd in ("crnn", "easyocr"):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            net, chars, meta = crnn_model(a.model, a.config, a.symbols)
+            net, chars, meta = crnn_model(a.model, a.config, a.symbols) if a.cmd == "crnn" else easyocr_model(a.model, a.config, a.key)
             onnx_path = t / "recogniser.onnx"
             diff = trace_export(net, meta["height"], 1, onnx_path, t, t_axis=1)
             stride = round(1500 / np.load(t / "y1500.npy").shape[1])
             prepare = {"height": meta["height"], "pad": 0, "stride": stride, "scale": "pm1"}
+            if a.cmd == "easyocr":
+                prepare["resize"] = "bicubic"
             how = {"kind": "ctc", "layout": "NTC", "blank": 0, "normal": "NFC"}
             bd = bidi_data(chars)
             if bd:
                 how["bidi"] = bd
             source = {"name": a.name, "homepage": a.homepage, "url": a.url, "sha256": sha256(a.model), "licence": a.licence,
                       "credit": a.credit, "format": "PyTorch checkpoint (CRNN-CTC)",
-                      "converted": f"built from its model_config.json and exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
+                      "converted": ("built from its model_config.json" if a.cmd == "crnn" else "built with EasyOCR's own network classes (msocr.easyocr_net, Apache-2.0)")
+                      + f" and exported to ONNX (opset 17) by msocr.adapt; ONNX Runtime against the model max |Δ| {diff:.2g}"}
             card = {"architecture": meta["spec"], "classes": len(chars) + 1}
             d, m = write_pack(Path(a.site), a.id, a.script, onnx_path, chars, prepare, how, source, a.licence, card,
                               seg_from=a.segmenter_from, page_height=a.page_height, pipeline=6, order=a.order)
