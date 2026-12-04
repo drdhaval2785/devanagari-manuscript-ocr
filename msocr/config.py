@@ -1,5 +1,6 @@
 """Paths and the registry of manuscripts that have ground truth."""
 import os
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent          # the repository's folder (manuscript_ocr/ here)
@@ -29,6 +30,19 @@ KRAKEN_SEG = "seg"
 def _image_name(num):
     # <pb n="0002_2"/>  ->  085885_00002_2.jpg
     return lambda pb: "{}_0{}_{}.jpg".format(num, *pb.split("_"))
+
+
+def _image_name_rv(num):
+    """Like _image_name, but for a TEI whose <pb> labels are folio sides as Manuscribe writes them: <pb n="1v"/>
+    and <pb n="2r"/> -> 00001_2.jpg and 00002_1.jpg (side 1 = recto, 2 = verso). The corpus's 0001_2 still works."""
+    def name(pb):
+        m = re.fullmatch(r"(\d+)([rv])", pb)
+        if m:
+            folio, side = int(m.group(1)), 1 if m.group(2) == "r" else 2
+        else:
+            folio, side = (int(x) for x in pb.split("_"))
+        return f"{num}_{folio:05d}_{side}.jpg"
+    return name
 
 
 # Manuscripts from other libraries, which come with a transcription (Muktabodha's e-texts, made into TEI and page
@@ -64,6 +78,18 @@ MANUSCRIPTS = _discover()
 EDITIONS = CORPUS.parent / "edit_manuscripts"
 MANUSCRIPTS["LDII_85885"]["tei"] = Path(os.environ.get("MSOCR_TEI_LDII_85885") or
                                         EDITIONS / "abhidhanachintamani_commentaries/charitrasimha/transcriptions/LDII_85885.xml")
+
+# D1, Durgapadaprabodha: a Manuscribe TEI of five sides (1v-3v), its PDF pages 2-6, page 1 blank. The folder is not
+# named after a library, so _discover does not find it; the TEI labels pages by folio side (1v), not by the corpus's
+# 0001_2, hence _image_name_rv. The images and the 6-page PDF excerpt are made by tools/tei_pdf_pages.py.
+D1_DIR = CORPUS / "haimalinganushasana_commentaries" / "durgapadaprabodha"
+MANUSCRIPTS["D1"] = {
+    "images": D1_DIR / "manuscripts" / "D1",
+    "image_name": _image_name_rv("D1"),
+    "text": "haimalinganushasana_commentaries",
+    "commentary": "durgapadaprabodha",
+    "tei": Path(os.environ.get("MSOCR_TEI_D1") or D1_DIR / "transcriptions" / "D1.xml"),
+}
 
 
 def not_text(ms_id: str) -> set:

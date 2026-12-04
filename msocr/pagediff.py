@@ -868,6 +868,7 @@ def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False
     mp = model_path(model)
     net, chars, ck = load_model(mp)
     name = short_name(mp)
+    display = name + (" + LM" if lm else "")      # what the page shows; the file name keeps the bare name
     others = []
     for spec in ([compare] if isinstance(compare, str) else compare) or []:
         if spec == "greedy":
@@ -889,7 +890,7 @@ def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False
     onames = [o["name"] for o in others]
     results = []
     for (image, n), g in zip(chosen, gts):
-        r = page_result(ms, image, n, g, seg, (net, chars, name), others, lm, widen)
+        r = page_result(ms, image, n, g, seg, (net, chars, display), others, lm, widen)
         results.append(r)
         extra = "".join(f" ({o} {c:.2f} %)" for o, c in zip(onames, r["cer_o"]))
         unp = f"; {r['unpaired_rows']} rows and {len(r['unpaired_lines'])} lines unpaired" if r["problems"] else ""
@@ -897,7 +898,7 @@ def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False
         fx = f"; the language model mended {r['lm'].get('mend', 0)} akṣaras, worsened {r['lm'].get('worse', 0)}" if "lm" in r else ""
         print(f"[pagediff] {ms} PDF page {n} = {image[:-4]}: {r['cer']:.2f} % CER{extra} over {r['n_scored']} lines{unp}{fx}; "
               f"{sum(len(ln['hints']) for ln in r['lines'])} hints for the truth")
-    meta = {"ms": ms, "seg": seg, "model": name, "model_label": model_label(mp, ck) + (" + language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else " (greedy, no language model)"),
+    meta = {"ms": ms, "seg": seg, "model": display, "model_label": model_label(mp, ck) + (" + language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else " (greedy, no language model)"),
             "others": onames, "other_labels": [o["label"] for o in others], "lm_study": any(o.get("kind") == "greedy" for o in others),
             "pdf_pages": count, "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             "cut": (f"each row {widen:g} of a line pitch wider at both ends than predict cuts it (across a rule in the "
