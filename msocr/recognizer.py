@@ -41,6 +41,10 @@ Three ways to train
                                        model that reads hands it has never seen; with the lines
                                        contributed from Manuscribe that passed their checks
                                        (msocr.contributions, msocr.linequality), unless --no-contributions
+  pool --scratch --run scratch         the same, but from random weights on every manuscript at once:
+                                       no LDII_85885 base, and the pieces warm-up of `train` first.
+                                       Compare it with a pool continued from a trained base on the
+                                       same held-out pages (tools/pool_compare.py).
 """
 import argparse
 import collections
@@ -215,6 +219,26 @@ def collate(samples, idx, aug=False):
     for k, t in enumerate(xs):
         x[k, 0, :, :t.shape[1]] = t
     return x, torch.tensor([t.shape[1] // STRIDE for t in xs])
+
+
+def _train_batches(net, samples, c2i, opt, batch, rng):
+    """One pass over `samples`, augmented; returns the mean CTC loss per character. Used by pool's
+    whole-line stage and by its scratch warm-up on pieces."""
+    net.train()
+    tot_loss = tot_chars = 0
+    for idx in batches(samples, batch, rng):
+        x, lens = collate(samples, idx, aug=True)
+        logp = net(x.to(DEVICE)).log_softmax(-1).cpu()
+        tg = torch.tensor([c2i[c] for i in idx for c in samples[i][1]])
+        tl = torch.tensor([len(samples[i][1]) for i in idx])
+        loss = nn.functional.ctc_loss(logp.permute(1, 0, 2), tg, lens, tl, reduction="sum", zero_infinity=True)
+        opt.zero_grad()
+        (loss / len(idx)).backward()
+        nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+        opt.step()
+        tot_loss += loss.item()
+        tot_chars += int(tl.sum())
+    return tot_loss / max(1, tot_chars)
 
 
 # ---------------------------------------------------------------- model
@@ -664,7 +688,9 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
                 print(f"  ! {ms}: no lines from {seg} (python -m msocr.align {ms} --seg={seg}); left out")
                 continue
             tr, sc = load_split(ms, "train", seg=seg), load_split(ms, "val", seg=seg)[:120]
-            found.append((ms, "transcribed", tr, sc))
+            # `exclude` works for a transcribed manuscript too: it is scored on its validation lines,
+            # trained on nothing, and is part of the unseen-hand number rather than the mean.
+            found.append((ms, "unseen", [], sc) if ms in exclude else (ms, "transcribed", tr, sc))
         elif list((d / "corrected").glob("*.txt")):
             if seg != "seg" and not (lines_dir(ms, seg) / "corrected" / "taken.txt").exists():
                 print(f"  ! {ms}: its corrected pages not cut from {seg} (python -m msocr.recognizer recut {ms} --seg {seg}); left out")
@@ -687,9 +713,10 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
     return found
 
 
-def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
-         contributions=True, seg="seg"):
-    """Continue a trained model on every manuscript that has training text, all at once.
+def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
+         contributions=True, seg="seg", scratch=False):
+    """Train on every manuscript that has training text, all at once: continue `base`, or start
+    from `scratch` (random weights).
 
     - every pass draws the same number of lines (per_pass / number of manuscripts) from each
       manuscript: a manuscript with fewer lines has them repeated, under different augmentation,
@@ -697,8 +724,11 @@ def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1
     - whole pages are held out per manuscript (the last `holdout` corrected pages; the val split
       of a transcribed one) and scored after every pass; the mean over manuscripts picks best.pt
     - `exclude` names manuscripts left out of training entirely and scored as unseen hands: the
-      number that says how generic the model is
+      number that says how generic the model is (for a transcribed one, its validation lines)
     - characters the base model has never seen get new output slots
+    - `scratch` starts from random weights instead of `base` and learns the alphabet from every
+      training and scored line; before the whole-line passes it runs the pieces warm-up of
+      `train` (stage 1), since a blank model cannot align a whole line on its own
     - contributed lines (unless contributions=False) come only as msocr.contributions.allowed() gives them, each
       contributed manuscript a source drawn at most CONTRIB_REPEAT times per line a pass, scored on its last folio
       sides where it has enough; a pass whose mean CER over the developer's own manuscripts is more than OWN_GUARD
@@ -712,9 +742,10 @@ def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1
     torch.manual_seed(seed)
     torch.set_num_threads(threads)
     rng = random.Random(seed)
+    lrate = (1e-3 if scratch else 3e-4) if lrate is None else lrate
     base = Path(base or ms_dir("LDII_85885") / "models" / "run3" / "best.pt")
 
-    print(f"\n[pool] run '{run}', starting from {base}   ({time.strftime('%Y-%m-%d %H:%M')})")
+    print(f"\n[pool] run '{run}', starting from {'blank weights' if scratch else base}   ({time.strftime('%Y-%m-%d %H:%M')})")
     t = time.time()
     print(f"  lines            : {'cut from Kraken segmentation' if seg == 'seg' else f'cut from {seg} by our own cutter'} (contributed lines: as Manuscribe cut them)")
     sources = pool_sources(ms_ids, holdout, exclude, contributions=False, seg=seg)
@@ -732,8 +763,14 @@ def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1
         return None
     quota = max(1, per_pass // len(training))
     quotas = {f[0]: min(quota, CONTRIB_REPEAT * len(f[2])) if f[1] == "contributed" else quota for f in training}
-    net, chars, ck = load_model(base)
-    chars, added = _extend_alphabet(net, chars, [s[1] for f in sources for s in f[2] + f[3]])
+    texts = [s[1] for f in sources for s in f[2] + f[3]]
+    if scratch:
+        chars = sorted(set("".join(texts)))
+        net = Recognizer(len(chars) + 1)
+        added = chars
+    else:
+        net, chars, ck = load_model(base)
+        chars, added = _extend_alphabet(net, chars, texts)
     c2i = {c: i + 1 for i, c in enumerate(chars)}
     net = net.to(DEVICE)
     opt = torch.optim.AdamW(net.parameters(), lrate, weight_decay=1e-4)
@@ -760,12 +797,16 @@ def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1
     elif contributions:
         print("  contributed      : none usable (python -m msocr.contributions sync, then quality)")
     print(f"  lines per pass   : {sum(quotas.values()):,} ({quota} from each manuscript, a contributed one at most {CONTRIB_REPEAT} draws of each of its lines)")
-    print(f"  new characters   : {' '.join(added) if added else 'none'}")
-    print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after {lag} passes without gain or {passes} passes\n")
+    if scratch:
+        print(f"  alphabet         : {len(chars)} characters, from every training and scored line; the model starts blank (random)")
+        print(f"  warm-up          : pieces (stage 1) until mean CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes, then whole lines")
+    else:
+        print(f"  new characters   : {' '.join(added) if added else 'none'}")
+    print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
     print(f"  CER % per manuscript on pages never trained on; mean over the manuscripts trained on picks the best model, "
           f"own = the mean over the developer's own (a pass more than {OWN_GUARD} worse there than before cannot be best)")
-    print(f"  pass | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
-    print(f"  -----+-----------+-------+-------+-" + "-+-".join("-" * 6 for _ in short) + "-+------+---------------")
+    print(f"  pass | stage  | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
+    print(f"  -----+--------+-----------+-------+-------+-" + "-+-".join("-" * 6 for _ in short) + "-+------+---------------")
 
     gers = []          # GER per manuscript of the last score(), beside its CER
 
@@ -782,69 +823,88 @@ def pool(run="pool1", base=None, passes=40, lrate=3e-4, per_pass=3000, holdout=1
         g = [x for x, f in zip(gers, sources) if f[2] and f[3]]
         return sum(g) / len(g)
 
-    def line(ep, loss, mean, own, cers, minutes, verdict):
-        print(f"  {ep:4d} | {loss:>9} | {mean:5.2f} | {own:5.2f} | " + " | ".join(f"{c:6.2f}" for c in cers) + f" | {minutes:4.1f} | {verdict}")
+    def line(ep, stage, loss, mean, own, cers, minutes, verdict):
+        print(f"  {ep:4d} | {stage:6s} | {loss:>9} | {mean:5.2f} | {own:5.2f} | " + " | ".join(f"{c:6.2f}" for c in cers) + f" | {minutes:4.1f} | {verdict}")
 
-    history = []
-    mean, own, cers = score()
-    own0 = own
-    line(0, "-", mean, own, cers, (time.time() - t) / 60, "before")
-    history.append({"pass": 0, "loss_per_char": "", "mean_cer": round(mean, 3), "own_cer": round(own, 3), **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
-                    "mean_ger": round(mean_ger(), 3), **{f"{f[0]} GER": round(g, 3) for f, g in zip(sources, gers)}, "minutes": 0})
-    best, best_ep, flat = mean, 0, 0
-    for ep in range(1, passes + 1):
-        t_ep = time.time()
+    def row(ep, stage, loss, mean, own, cers, minutes):
+        return {"pass": ep, "stage": stage, "loss_per_char": "" if loss == "" else round(float(loss), 4),
+                "mean_cer": round(mean, 3), "own_cer": round(own, 3), **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
+                "mean_ger": round(mean_ger(), 3), **{f"{f[0]} GER": round(g, 3) for f, g in zip(sources, gers)},
+                "minutes": round(minutes, 2)}
+
+    def write_history():
+        with open(run_dir / "history.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(history[0].keys()))
+            w.writeheader()
+            w.writerows(history)
+
+    def draw_lines():
         samples = []
         for ms, _, tr, _ in training:
             q = quotas[ms]
             samples += rng.sample(tr, q) if len(tr) >= q else rng.choices(tr, k=q)
-        net.train()
-        tot_loss = tot_chars = 0
-        for idx in batches(samples, batch, rng):
-            x, lens = collate(samples, idx, aug=True)
-            logp = net(x.to(DEVICE)).log_softmax(-1).cpu()
-            tg = torch.tensor([c2i[c] for i in idx for c in samples[i][1]])
-            tl = torch.tensor([len(samples[i][1]) for i in idx])
-            loss = nn.functional.ctc_loss(logp.permute(1, 0, 2), tg, lens, tl, reduction="sum", zero_infinity=True)
-            opt.zero_grad()
-            (loss / len(idx)).backward()
-            nn.utils.clip_grad_norm_(net.parameters(), 5.0)
-            opt.step()
-            tot_loss += loss.item()
-            tot_chars += int(tl.sum())
+        return samples
+
+    history = []
+    mean, own, cers = score()
+    line(0, "init", "-", mean, own, cers, (time.time() - t) / 60, "blank (random weights)" if scratch else "before")
+    history.append(row(0, "init", "", mean, own, cers, 0))
+    write_history()
+
+    if scratch:
+        # A blank model cannot align a ~140-character line by itself (chunks.py); short pieces bring
+        # the mean validation CER under PIECES_UNTIL_CER first, exactly as `train` does on one hand.
+        for ep in range(1, PIECES_MAX_PASSES + 1):
+            t_ep = time.time()
+            pieces = make_pieces(draw_lines(), rng)
+            loss = _train_batches(net, pieces, c2i, opt, max(8, batch * 2), rng)
+            mean, own, cers = score()
+            torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean,
+                        "val_ger": mean_ger(), "own_cer": own, "lines": seg, "stage": "pieces"}, run_dir / "last.pt")
+            verdict = "warm-up done" if mean < PIECES_UNTIL_CER else "warm-up on pieces"
+            line(ep, "pieces", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
+            history.append(row(ep, "pieces", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60))
+            write_history()
+            if mean < PIECES_UNTIL_CER:
+                break
+        print("  stage 1 done; whole lines from the next pass"
+              + ("" if mean < PIECES_UNTIL_CER else f" (warm-up did not reach {PIECES_UNTIL_CER:.0f}%; whole lines start slowly)"))
+        best, best_ep, flat, own0 = None, 0, 0, own
+    else:
+        best, best_ep, flat, own0 = mean, 0, 0, own
+
+    for ep in range(1, passes + 1):
+        t_ep = time.time()
+        loss = _train_batches(net, draw_lines(), c2i, opt, batch, rng)
         mean, own, cers = score()
         state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean, "val_ger": mean_ger(), "own_cer": own, "lines": seg,
-                 "sources": [f[0] for f in training], "contributions": packages}
-        if mean < best and own <= own0 + OWN_GUARD:
+                 "sources": [f[0] for f in training], "contributions": packages, "stage": "lines"}
+        if (best is None or mean < best) and own <= own0 + OWN_GUARD:
             best, best_ep, flat = mean, ep, 0
             torch.save(state, run_dir / "best.pt")
             verdict = "new best"
         else:
             flat += 1
-            verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if mean < best else f"no gain for {flat} pass(es)")
+            verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if best is not None and mean < best else f"no gain for {flat} pass(es)")
             if flat % 3 == 0:
                 for g in opt.param_groups:
                     g["lr"] *= 0.5
                 verdict += f", learning rate now {opt.param_groups[0]['lr']:.1e}"
         torch.save(state, run_dir / "last.pt")
-        line(ep, f"{tot_loss / tot_chars:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
-        history.append({"pass": ep, "loss_per_char": round(tot_loss / tot_chars, 4), "mean_cer": round(mean, 3), "own_cer": round(own, 3),
-                        **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
-                        "mean_ger": round(mean_ger(), 3), **{f"{f[0]} GER": round(g, 3) for f, g in zip(sources, gers)},
-                        "minutes": round((time.time() - t_ep) / 60, 2)})
-        with open(run_dir / "history.csv", "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=list(history[0].keys()))
-            w.writeheader()
-            w.writerows(history)
+        line(ep, "lines", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
+        history.append(row(ep, "lines", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60))
+        write_history()
         if flat >= lag:
             print(f"  no gain for {lag} passes: stopping")
             break
-    print(f"\n[pool] mean CER over the {len([f for f in training if f[3]])} manuscripts scored: {history[0]['mean_cer']:.2f}% before -> {best:.2f}% after (pass {best_ep})"
+    start = "blank" if scratch else "before"
+    print(f"\n[pool] mean CER over the {len([f for f in training if f[3]])} manuscripts scored: {history[0]['mean_cer']:.2f}% {start} -> {best:.2f}% after (pass {best_ep})"
           + (f"; {len(packages)} contributed package(s) in it" if packages and best_ep else ""))
     print(f"  model: {run_dir / 'best.pt'}" if best_ep else "  no improvement; no model saved")
     if best_ep:         # CER and GER of each manuscript, before and with the model kept
-        h0, hb = history[0], history[best_ep]
-        print(f"  mean GER (akṣaras): {h0['mean_ger']:.2f}% before -> {hb['mean_ger']:.2f}% after")
+        h0 = history[0]
+        hb = next(r for r in history if r["pass"] == best_ep and r["stage"] == "lines")
+        print(f"  mean GER (akṣaras): {h0['mean_ger']:.2f}% {start} -> {hb['mean_ger']:.2f}% after")
         print(f"  {'manuscript':<22} {'CER before':>10} {'after':>7}   {'GER before':>10} {'after':>7}")
         for f in sources:
             print(f"  {f[0]:<22} {h0[f[0]]:>10.2f} {hb[f[0]]:>7.2f}   {h0[f[0] + ' GER']:>10.2f} {hb[f[0] + ' GER']:>7.2f}")
@@ -882,7 +942,10 @@ def test(ms_id, run="run1", show=5, model=None, seg="seg", lm=None):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["train", "test", "finetune", "pool", "recut"])
-    ap.add_argument("--base", default=str(ms_dir("LDII_85885") / "models" / "run3" / "best.pt"), help="model to fine-tune from")
+    ap.add_argument("--base", default=str(ms_dir("LDII_85885") / "models" / "run3" / "best.pt"),
+                    help="model to fine-tune or pool from (pool --scratch ignores it)")
+    ap.add_argument("--scratch", action="store_true", help="pool: start from random weights on all manuscripts, with the pieces warm-up, instead of continuing --base")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--passes", type=int, default=30)
     ap.add_argument("--holdout", type=int, default=1, help="corrected pages kept back for scoring")
     ap.add_argument("--lm", help="test: a language model build (default the newest under data/lm), or 'none'")
@@ -902,15 +965,15 @@ if __name__ == "__main__":
     ap.add_argument("--seg", default="seg", help="train/test: lines from Kraken's segmentation (seg) or the U-Net's (seg_torch)")
     a = ap.parse_args()
     if a.command == "pool":
-        pool(a.run, a.base, a.passes, lrate=a.lrate or 3e-4, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
-             threads=a.threads, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg)
+        pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
+             threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch)
         raise SystemExit
     if len(a.ms_id) != 1:
         ap.error(f"{a.command} takes exactly one manuscript")
     if a.command == "train":
-        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seg=a.seg)
+        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seed=a.seed, seg=a.seg)
     elif a.command == "finetune":
-        finetune(a.ms_id[0], a.base, a.run, a.passes, holdout=a.holdout, threads=a.threads, seg=a.seg)
+        finetune(a.ms_id[0], a.base, a.run, a.passes, holdout=a.holdout, threads=a.threads, seed=a.seed, seg=a.seg)
     elif a.command == "recut":
         recut_corrected(a.ms_id[0], a.seg if a.seg != "seg" else "seg_torch")
     else:

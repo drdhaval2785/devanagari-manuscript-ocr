@@ -257,10 +257,52 @@ every pass; the mean over the manuscripts picks `best.pt`. Everything goes to
 ```
 
 `--exclude` keeps a manuscript out of training and scores it as an unseen hand on all its
-corrected pages: the number that says how generic the model has become. Name manuscripts after
-`pool` to use only those. A pass of 3000 lines takes about 3 minutes; the run stops after 8 passes
-without gain or `--passes` (40). A corrected page whose line count does not match its line images
-is skipped and reported, as in `finetune`.
+corrected pages (for a transcribed one, its validation lines): the number that says how generic
+the model has become. Name manuscripts after `pool` to use only those. A pass of 3000 lines takes
+about 3 minutes; the run stops after 8 passes without gain or `--passes` (40). A corrected page
+whose line count does not match its line images is skipped and reported, as in `finetune`.
+
+**Training de novo on every hand** (2026-12-03). `pool --scratch` starts from random weights
+instead of `--base`, learns the alphabet from every training and scored line, and runs the
+pieces warm-up of `train` (short pieces until the mean validation CER is under 30 %, then whole
+lines). It is otherwise the same pooled pass as above: the same lines from each manuscript, the
+same held-out pages, the same mean CER picking `best.pt`. This is the clean test of whether
+starting from LDII_85885 and adding hands gradually is better or worse than learning all hands
+together from nothing:
+
+```
+# the same budget as pool4b: 300 lines from each of the 37 sources, every pass
+.venv/bin/python -m msocr.recognizer pool --scratch --run pool5-scratch --seg seg_torch \
+    --per-pass 11100 --passes 50 --lag 10 --batch 8 --threads 6 --seed 0 2>&1 | tee logs/train_pool5_scratch.out
+
+# the control: the same pooled run from run4 (LDII_85885 trained from scratch), not from a random start
+.venv/bin/python -m msocr.recognizer pool --run pool5-warm --base data/LDII_85885/models/run4/best.pt \
+    --seg seg_torch --per-pass 11100 --passes 50 --lag 10 --batch 8 --threads 6 --seed 0 2>&1 | tee logs/train_pool5_warm.out
+
+PYTHONPATH=. .venv/bin/python tools/pool_compare.py pool4b pool5-scratch --boot 5000
+PYTHONPATH=. .venv/bin/python tools/pool_compare.py pool5-warm pool5-scratch --boot 5000
+```
+
+`tools/pool_compare.py` scores both checkpoints on exactly the pages pool holds out, manuscript
+by manuscript, with a paired bootstrap over manuscripts (and over lines) so that a difference
+smaller than the held-out pages can resolve is not read as a gain. `B-A` is in CER points, so
+negative means B reads better. A difference between scratch and pool4b mixes the whole historical
+chain (different data versions, learning rates and passes); the run from run4 isolates the one
+question — does pretraining on one hand help or hurt the pooled model? — and is the comparison to
+trust. Judge on clean tests too: `recognizer test LDII_85885 --seg seg_torch` (its 19 test pages
+were never in any pool) and an `--exclude` set of hands that neither model trains on or selects
+on:
+
+```
+.venv/bin/python -m msocr.recognizer pool --scratch --run pool5-scratch-unseen --seg seg_torch \
+    --per-pass 9900 --passes 50 --lag 10 --exclude LDII_4278 LDII_6487 LDII_9851 LDII_80136 \
+    --seed 0 2>&1 | tee logs/train_pool5_scratch_unseen.out
+.venv/bin/python -m msocr.recognizer pool --run pool5-warm-unseen --base data/LDII_85885/models/run4/best.pt \
+    --seg seg_torch --per-pass 9900 --passes 50 --lag 10 --exclude LDII_4278 LDII_6487 LDII_9851 LDII_80136 \
+    --seed 0 2>&1 | tee logs/train_pool5_warm_unseen.out
+PYTHONPATH=. .venv/bin/python tools/pool_compare.py pool5-warm-unseen pool5-scratch-unseen \
+    --exclude LDII_4278 LDII_6487 LDII_9851 LDII_80136 --only-exclude --boot 5000
+```
 
 ## A page's reading against its ground truth, to look at
 
