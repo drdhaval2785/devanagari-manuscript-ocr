@@ -175,6 +175,29 @@ by hand. A manuscript that came as one PDF has its page images extracted beside 
 (`<6-digit number>_<5-digit folio>_<side>.jpg`, the cover as folio 0): see `AKGM_0025383` in
 `abhidhanachintamani_commentaries/charitrasimha/manuscripts/`.
 
+## Reading a PDF with a model pack
+
+A model pack from `manuscribe-models` can be applied to a PDF (or a page image) without extracting its pages first.
+Install the PDF rasteriser once (`.venv/bin/pip install pypdfium2`; PyMuPDF also works with `--renderer mupdf`), then:
+
+```
+.venv/bin/python -m msocr.pdfpack --pack ../manuscribe-models/packs/pack-20261128b-p2-s1 book.pdf
+```
+
+The pack may be a folder or a name under `manuscribe-models/packs/` (`--list-packs` lists them). The command follows
+the pack's `manifest.json` (segmenter, recogniser, characters, language model, word spacer; a `fetch` that is a URL is
+downloaded and checked against its sha256, one that is a path is followed into the pack that holds it), takes the
+segmenter's height from its `pipeline.json`, finds the photographed leaf inside each PDF page, draws it at the pack's
+`page_height`, turns it to the orientation that reads best, and passes it to `msocr.reference.run_page` — the same
+pipeline Manuscribe's JavaScript port copies. Text is printed a page at a time; `--json` gives blocks, lines, boxes and
+confidences. `--layout tripatha` or `panchapatha` reads a commentary page's blocks, `--no-lm` and `--no-spaces` turn
+off the model pack's LM and spacer, and `--pages 3-10,14` selects pages. `manuscribe-models/README.md` has the full
+list of switches.
+
+A pack reads the hands it was trained on. A clean page of one of those hands reads well; a faded photograph of another
+hand may read poorly even though the segmenter finds its lines, and `--enhance stretch` (or `otsu`, `sauvola`) can
+sometimes help.
+
 ## A manuscript with a Muktabodha e-text (2026-11-27)
 
 Muktabodha's library (muktabodha.org) publishes diplomatic transcriptions of manuscripts that eGangotri has scanned
