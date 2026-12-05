@@ -189,10 +189,22 @@ the pack's `manifest.json` (segmenter, recogniser, characters, language model, w
 downloaded and checked against its sha256, one that is a path is followed into the pack that holds it), takes the
 segmenter's height from its `pipeline.json`, finds the photographed leaf inside each PDF page, draws it at the pack's
 `page_height`, turns it to the orientation that reads best, and passes it to `msocr.reference.run_page` — the same
-pipeline Manuscribe's JavaScript port copies. Text is printed a page at a time; `--json` gives blocks, lines, boxes and
-confidences. `--layout tripatha` or `panchapatha` reads a commentary page's blocks, `--no-lm` and `--no-spaces` turn
-off the model pack's LM and spacer, and `--pages 3-10,14` selects pages. `manuscribe-models/README.md` has the full
-list of switches.
+pipeline Manuscribe's JavaScript port copies.
+
+Nothing goes to standard output by default: a folder named after the PDF (`book/` for `book.pdf`, beside the PDF) is
+made, and the reading is written there:
+
+- `page-0001.txt`, `page-0002.txt`, …: one text file per page read.
+- `book.txt`: the same reading in one file, with `===== page N =====` markers.
+- `--xml`: `book.xml`, a TEI transcription in the form Manuscribe exports (a `<pb n="N" level="#ocr"/>` per page,
+  `<lb n="1"/>` per line, and for a commentary page a `<div type="commentary">` with `<cb n="top"/>`, `right`, `left`
+  and `bottom`; with word spaces on, `break="no"` marks a line that runs on into the next). `<pb n>` is the PDF page
+  number; a scanned PDF does not carry the manuscript's own folio numbers.
+- `--json`: `book.json`, with each page, block and line, its confidence, baseline and outline.
+
+`--out-dir DIR` writes to another folder, and `--stdout` also prints the combined text. `--layout tripatha` or
+`panchapatha` reads a commentary page's blocks, `--no-lm` and `--no-spaces` turn off the model pack's LM and spacer,
+and `--pages 3-10,14` selects pages. `manuscribe-models/README.md` has the full list of switches.
 
 A pack reads the hands it was trained on. A clean page of one of those hands reads well; a faded photograph of another
 hand may read poorly even though the segmenter finds its lines, and `--enhance stretch` (or `otsu`, `sauvola`) can

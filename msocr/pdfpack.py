@@ -12,7 +12,9 @@ A PDF page is not always the leaf the pack was trained on: it may carry a printe
 or be photographed upside down. The leaf is found by its ink, drawn at the height the pack names (`page_height`), and
 turned to the orientation its recogniser reads best (or the one --rotate names). It is then handed to
 msocr.reference.run_page, the same pure-function pipeline Manuscribe's JavaScript port copies, and the rows it finds
-are printed in reading order.
+are written to a folder named after the PDF: one text file per page and a combined text file. --xml adds a TEI file in
+the form Manuscribe exports (a <pb> per page, an <lb> per line, and <cb> blocks for commentary), --json the same pages
+with boxes and confidences.
 
 Models named by a URL in a manifest are fetched into the cache (`~/.cache/manuscribe-models` by default) and checked
 against their sha256; a `fetch` that is a relative path is followed to the pack or sibling pack that holds it. The
@@ -26,9 +28,12 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
 
 import numpy as np
 from PIL import Image
@@ -36,6 +41,15 @@ from PIL import Image
 from . import params
 
 BLOCKS = ("main", "top", "right", "left", "bottom")
+LANGUAGES = {
+    "ar": "Arabic", "bo": "Tibetan", "cop": "Coptic", "de": "German", "el": "Greek", "en": "English",
+    "fa": "Persian", "fr": "French", "grc": "Ancient Greek", "he": "Hebrew", "hi": "Hindi", "hy": "Armenian",
+    "it": "Italian", "ja": "Japanese", "ka": "Georgian", "kn": "Kannada", "ko": "Korean", "la": "Latin",
+    "lzh": "Literary Chinese", "ml": "Malayalam", "mr": "Marathi", "ne": "Nepali", "pa": "Punjabi",
+    "ru": "Russian", "sa": "Sanskrit", "si": "Sinhala", "syr": "Syriac", "ta": "Tamil", "te": "Telugu",
+    "th": "Thai", "ur": "Urdu", "yi": "Yiddish", "zh": "Chinese",
+}
+XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 DEFAULT_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "manuscribe-models"
 
 
@@ -344,21 +358,34 @@ def open_pdf(path, renderer, dpi):
     return len(doc), page, doc.close
 
 
+def output_dir(pdf, given):
+    """Where the reading goes: the folder given, or one named after the PDF beside it"""
+    out = given.expanduser() if given else pdf.with_suffix("")
+    if out == pdf:                                  # a file with no suffix: keep the folder distinct from it
+        out = pdf.with_name(pdf.name + "_ocr")
+    if out.exists() and not out.is_dir():
+        die(f"output path is not a folder: {out}")
+    return out
+
+
 def parse_pages(spec, n):
     if not spec:
         return list(range(1, n + 1))
     out = []
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            a = int(a) if a else 1
-            b = int(b) if b else n
-            out += list(range(a, b + 1))
-        else:
-            out.append(int(part))
+    try:
+        for part in spec.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                a = int(a) if a else 1
+                b = int(b) if b else n
+                out += list(range(a, b + 1))
+            else:
+                out.append(int(part))
+    except ValueError:
+        die(f"--pages must be numbers and ranges, not {spec!r}")
     return sorted({p for p in out if 1 <= p <= n})
 
 
@@ -454,22 +481,204 @@ def json_blocks(out):
     return blocks
 
 
-def format_text(pages, layout):
+def boxes_of(blocks):
+    """The blocks in reading order, including any a pack or layout names that BLOCKS does not"""
+    return [b for b in BLOCKS if b in blocks] + [b for b in blocks if b not in BLOCKS]
+
+
+def line_texts(blocks, box):
+    """The block's non-empty lines, stripped, in reading order"""
+    return [line["text"].strip() for line in blocks.get(box, []) if line["text"].strip()]
+
+
+def format_page_text(blocks):
+    """One page as text. A page with only a main text has no block marker; one with commentary names each block."""
+    boxes = boxes_of(blocks)
+    if not any(line_texts(blocks, b) for b in boxes if b != "main"):
+        return "\n".join(line_texts(blocks, "main"))
+    chunks = []
+    for box in boxes:
+        lines = line_texts(blocks, box)
+        if lines:
+            chunks.append(f"[{box}]")
+            chunks += lines
+    return "\n".join(chunks)
+
+
+def format_text(pages):
+    """Every page, with a page marker and a blank line between pages"""
     chunks = []
     for page_no, blocks in pages:
         chunks.append(f"===== page {page_no} =====")
-        boxes = [b for b in BLOCKS if b in blocks] + [b for b in blocks if b not in BLOCKS]
-        if layout in ("linear", "main") and boxes == ["main"]:
-            chunks += [line["text"].strip() for line in blocks["main"] if line["text"].strip()]
-        else:
-            for box in boxes:
-                lines = [line for line in blocks[box] if line["text"].strip()]
-                if not lines:
-                    continue
-                chunks.append(f"[{box}]")
-                chunks += [line["text"].strip() for line in lines]
+        page = format_page_text(blocks)
+        if page:
+            chunks.append(page)
         chunks.append("")
     return "\n".join(chunks).rstrip() + "\n"
+
+
+def usual_line_counts(pages):
+    """The most common line count of each block over the pages that have it -> {box: n}"""
+    counts = {}
+    for _, blocks in pages:
+        for box, lines in blocks.items():
+            n = sum(1 for line in lines if line["text"].strip())
+            if n:
+                counts.setdefault(box, Counter())[n] += 1
+    out = {}
+    for box in BLOCKS:
+        if box in counts:
+            out[box] = counts[box].most_common(1)[0][0]
+    for box in counts:
+        if box not in out:
+            out[box] = counts[box].most_common(1)[0][0]
+    return out
+
+
+def _xml_text(text):
+    return escape(XML_BAD.sub("", text))
+
+
+def _xml_attr(text):
+    return quoteattr(XML_BAD.sub("", text))
+
+
+def model_name(entry, fallback):
+    """A model entry's name for the TEI header. Packs name it in `run` (or the run a card records), older ones only
+    by the path it was trained from, adapted ones in the `source` object."""
+    entry = entry or {}
+    card = entry.get("card") or {}
+    source = entry.get("source")
+    lineage = next((run.get("run") for run in card.get("lineage") or [] if run.get("run")), None)
+    for value in (entry.get("run"), card.get("run"), lineage, source if isinstance(source, str) else None,
+                  (source or {}).get("name") if isinstance(source, dict) else None):
+        if value:
+            return str(value)
+    return entry.get("file") or fallback
+
+
+def tei(pages, ctx, layout, title):
+    """The reading as Manuscribe exports it: a <pb> per page, an <lb> per line, and a commentary stream with
+    <cb n="top|right|left|bottom"/> for a tripāṭha or pañcapāṭha page. The parts a proofreader adds later are not
+    here; every page is marked level="#ocr" and every line is the machine's."""
+    from .export import BOX_LABEL, LAYOUT_LABEL, ends_word
+
+    manifest = ctx["manifest"]
+    script = manifest.get("script") or ""
+    lang = LANGUAGES.get(script.split("-")[0].lower(), "")
+    usual = usual_line_counts(pages)
+    written = usual.get("main") or (max(usual.values()) if usual else 0)
+    layout_text = f"{LAYOUT_LABEL.get(layout, layout)} layout."
+    if usual:
+        layout_text += " Lines per folio side: " + ", ".join(
+            f"{BOX_LABEL.get(b, b)} {n}" for b, n in usual.items()) + "."
+
+    date = time.strftime("%Y-%m-%d")
+    pack = ctx["dir"].name
+    seg = ctx["seg"]
+    rec = ctx["rec"]
+    seg_label = model_name(seg, "segmenter")
+    rec_label = model_name(rec, "recogniser")
+    model_bits = [f"segmenter {seg_label}", f"recogniser {rec_label}"]
+    if ctx["lm"]:
+        model_bits.append("language model")
+    if ctx["spacer"]:
+        sp = (manifest.get("models") or {}).get("spacer") or {}
+        sp_label = model_name(sp, "")
+        model_bits.append(f"word spacer {sp_label}" if sp_label else "word spacer")
+    model_label = "Manuscribe recognition: " + ", ".join(model_bits)
+
+    text_lang = ""
+    if script:
+        if lang:
+            text_lang = f'<textLang mainLang={_xml_attr(script)}>{_xml_text(lang)}</textLang>'
+        else:
+            text_lang = f'<textLang mainLang={_xml_attr(script)}/>'
+    layout_attr = f' writtenLines="{written}"' if written else ""
+    text_attr = f' xml:lang={_xml_attr(script)}' if script else ""
+
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<TEI xmlns="http://www.tei-c.org/ns/1.0">',
+           '  <teiHeader>',
+           '    <fileDesc>',
+           '      <titleStmt>',
+           f'        <title>{_xml_text(title)}</title>',
+           '      </titleStmt>',
+           '      <publicationStmt>',
+           '        <p>Unpublished diplomatic transcription, prepared with Manuscribe.</p>',
+           '      </publicationStmt>',
+           '      <sourceDesc>',
+           '        <msDesc>',
+           '          <msIdentifier>',
+           f'            <idno type="siglum">{_xml_text(title)}</idno>',
+           '          </msIdentifier>',
+           '          <msContents>',
+           '            <msItem>',
+           f'              <title>{_xml_text(title)}</title>']
+    if text_lang:
+        out.append(f'              {text_lang}')
+    out += ['            </msItem>',
+            '          </msContents>',
+            '          <physDesc>',
+            '            <objectDesc form="pothi">',
+            '              <layoutDesc>',
+            f'                <layout{layout_attr}><p>{_xml_text(layout_text)}</p></layout>',
+            '              </layoutDesc>',
+            '            </objectDesc>',
+            '          </physDesc>',
+            '        </msDesc>',
+            '      </sourceDesc>',
+            '    </fileDesc>',
+            '    <encodingDesc><appInfo>',
+            '      <application ident="Manuscribe"><label>Manuscribe</label></application>',
+            f'      <application ident="Manuscribe_recognition" version={_xml_attr(pack)} when="{date}">'
+            f'<label>{_xml_text(model_label)}</label>'
+            '<desc>Text proposed by handwriting recognition, read by msocr.pdfpack; not proofread.</desc></application>',
+            '    </appInfo></encodingDesc>',
+            '    <revisionDesc>',
+            '      <listChange ordered="true">',
+            '        <change xml:id="ocr" n="0" type="proofreading">Text recognised by a program (OCR), not yet proofread</change>',
+            '      </listChange>',
+            f'      <change when="{date}">Exported from msocr.pdfpack.</change>',
+            '    </revisionDesc>',
+            '  </teiHeader>',
+            f'  <text{text_attr}>',
+            '    <body>',
+            '      <div type="base-text">']
+
+    spaced = ctx["spacer"] is not None
+    state = {}
+
+    def emit_lines(blocks, box):
+        n = 0
+        for line in blocks.get(box, []):
+            raw = line["text"]
+            if not raw.strip():
+                continue
+            n += 1
+            brk = state.get(box, False) if spaced else True
+            out.append(f'<lb n="{n}"' + (' break="no"' if brk else "") + f'/>{_xml_text(raw.strip())}')
+            state[box] = not ends_word(raw)
+
+    for page_no, blocks in pages:
+        out.append(f'<pb n="{page_no}" level="#ocr"/>')
+        emit_lines(blocks, "main")
+
+    multi = any(line_texts(blocks, b) for _, blocks in pages for b in boxes_of(blocks) if b != "main")
+    out.append('      </div>')
+    if multi:
+        out.append('      <div type="commentary">')
+        for page_no, blocks in pages:
+            comm = [b for b in boxes_of(blocks) if b != "main" and line_texts(blocks, b)]
+            if not comm:
+                continue
+            out.append(f'<pb n="{page_no}" level="#ocr"/>')
+            for box in comm:
+                out.append(f'<cb n="{box}"/>')
+                emit_lines(blocks, box)
+        out.append('      </div>')
+    out += ['    </body>', '  </text>', '</TEI>']
+    return "\n".join(out) + "\n"
 
 
 # ---------------------------------------------------------------- the command
@@ -477,7 +686,7 @@ def format_text(pages, layout):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="python -m msocr.pdfpack",
-        description="Read a PDF (or an image) with a Manuscribe model pack and print its text.")
+        description="Read a PDF (or an image) with a Manuscribe model pack and write its text.")
     ap.add_argument("pdf", type=Path, nargs="?", help="PDF, or PNG/JPEG/TIFF image, to read")
     ap.add_argument("--pack", "-p", help="pack folder or name under packs/ (required unless --list-packs)")
     ap.add_argument("--pages", help="pages to read, as 1-based numbers and ranges: 1-5,8,10-")
@@ -497,8 +706,11 @@ def main(argv=None):
                     help="contrast help for faded or tinted pages (default none; auto retries with stretch if a page reads nothing)")
     ap.add_argument("--no-lm", action="store_true", help="do not use the pack's language model")
     ap.add_argument("--no-spaces", action="store_true", help="do not put in the pack's word spaces")
-    ap.add_argument("--json", action="store_true", help="write page, block, line, box and confidence as JSON")
-    ap.add_argument("--out", "-o", type=Path, help="write here instead of standard output")
+    ap.add_argument("--out-dir", "-o", type=Path,
+                    help="write the text, XML and JSON files here (default: a folder named after the PDF, beside it)")
+    ap.add_argument("--xml", action="store_true", help="also write <stem>.xml, a Manuscribe-style TEI transcription")
+    ap.add_argument("--json", action="store_true", help="also write <stem>.json with pages, blocks, lines, baselines and confidences")
+    ap.add_argument("--stdout", action="store_true", help="also print the combined text to standard output")
     ap.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help=f"model cache (default {DEFAULT_CACHE})")
     ap.add_argument("--list-packs", action="store_true", help="list the packs found and exit")
     ap.add_argument("--quiet", action="store_true", help="no progress on standard error")
@@ -530,8 +742,11 @@ def main(argv=None):
         ap.error("--pack is required (or use --list-packs)")
     if args.rotate != "auto" and args.rotate not in ("0", "90", "180", "270"):
         ap.error("--rotate must be auto or one of 0, 90, 180, 270")
+    if args.dpi <= 0:
+        ap.error("--dpi must be positive")
     if not args.pdf.is_file():
         die(f"no such file: {args.pdf}")
+    out_dir = output_dir(args.pdf, args.out_dir)
 
     pack_dir = find_pack(args.pack)
     ctx = open_pack(pack_dir, args.cache, args.quiet, lm_on=not args.no_lm, spaces_on=not args.no_spaces)
@@ -596,17 +811,35 @@ def main(argv=None):
         out_pages.append((page_no, out))
     close()
 
-    if args.json:
-        result = {"pack": pack_dir.name, "source": str(args.pdf), "page_height": ctx["page_h"],
-                  "pages": [{"page": no, "blocks": json_blocks(blocks)} for no, blocks in out_pages]}
-        text = json.dumps(result, ensure_ascii=False, indent=1) + "\n"
-    else:
-        text = format_text(out_pages, args.layout)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.out:
-        args.out.write_text(text, encoding="utf-8")
-        log(f"wrote {args.out}", args.quiet)
-    else:
+    text = format_text(out_pages)
+    page_files = []
+    for page_no, blocks in out_pages:
+        page = format_page_text(blocks)
+        path = out_dir / f"page-{page_no:04d}.txt"
+        path.write_text(page + ("\n" if page else ""), encoding="utf-8")
+        page_files.append(path)
+
+    combined = out_dir / f"{args.pdf.stem}.txt"
+    combined.write_text(text, encoding="utf-8")
+    log(f"wrote {len(page_files)} page file(s) to {out_dir}", args.quiet)
+    log(f"  text {combined}", args.quiet)
+
+    if args.xml:
+        path = out_dir / f"{args.pdf.stem}.xml"
+        path.write_text(tei(out_pages, ctx, args.layout, args.pdf.stem), encoding="utf-8")
+        log(f"  TEI  {path}", args.quiet)
+
+    if args.json:
+        result = {"pack": pack_dir.name, "source": str(args.pdf), "layout": args.layout,
+                  "script": ctx["manifest"].get("script"), "page_height": ctx["page_h"],
+                  "pages": [{"page": no, "blocks": json_blocks(blocks)} for no, blocks in out_pages]}
+        path = out_dir / f"{args.pdf.stem}.json"
+        path.write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        log(f"  JSON {path}", args.quiet)
+
+    if args.stdout:
         sys.stdout.write(text)
     return 0
 
