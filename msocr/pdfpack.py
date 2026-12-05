@@ -12,9 +12,9 @@ A PDF page is not always the leaf the pack was trained on: it may carry a printe
 or be photographed upside down. The leaf is found by its ink, drawn at the height the pack names (`page_height`), and
 turned to the orientation its recogniser reads best (or the one --rotate names). It is then handed to
 msocr.reference.run_page, the same pure-function pipeline Manuscribe's JavaScript port copies, and the rows it finds
-are written to a folder named after the PDF: one text file per page and a combined text file. --xml adds a TEI file in
-the form Manuscribe exports (a <pb> per page, an <lb> per line, and <cb> blocks for commentary), --json the same pages
-with boxes and confidences.
+are written to a folder named after the PDF: one text file per page and a combined text file, both as the pages are
+read. --xml adds a whole-book TEI file in the form Manuscribe exports (a <pb> per page, an <lb> per line, and <cb>
+blocks for commentary), --json the same pages with boxes and confidences; both are written when the run finishes.
 
 Models named by a URL in a manifest are fetched into the cache (`~/.cache/manuscribe-models` by default) and checked
 against their sha256; a `fetch` that is a relative path is followed to the pack or sibling pack that holds it. The
@@ -505,18 +505,6 @@ def format_page_text(blocks):
     return "\n".join(chunks)
 
 
-def format_text(pages):
-    """Every page, with a page marker and a blank line between pages"""
-    chunks = []
-    for page_no, blocks in pages:
-        chunks.append(f"===== page {page_no} =====")
-        page = format_page_text(blocks)
-        if page:
-            chunks.append(page)
-        chunks.append("")
-    return "\n".join(chunks).rstrip() + "\n"
-
-
 def usual_line_counts(pages):
     """The most common line count of each block over the pages that have it -> {box: n}"""
     counts = {}
@@ -772,7 +760,10 @@ def main(argv=None):
         split_spaced = ss
 
     doc_rotation = None
-    out_pages = []
+    out_pages = [] if (args.xml or args.json) else None
+    out_dir.mkdir(parents=True, exist_ok=True)
+    combined = out_dir / f"{args.pdf.stem}.txt"
+    combined_f = combined.open("w", encoding="utf-8")
     for i, page_no in enumerate(pages, 1):
         page = get_page(page_no)
         page = crop_leaf(page, args.crop)
@@ -806,24 +797,26 @@ def main(argv=None):
             (args.debug_dir / f"page-{page_no:04d}.json").write_text(
                 json.dumps(json_blocks(out), ensure_ascii=False, indent=1), encoding="utf-8")
 
+        page_text = format_page_text(out)
+        (out_dir / f"page-{page_no:04d}.txt").write_text(
+            page_text + ("\n" if page_text else ""), encoding="utf-8")
+        chunk = ("" if i == 1 else "\n") + f"===== page {page_no} =====\n"
+        if page_text:
+            chunk += page_text + "\n"
+        combined_f.write(chunk)
+        combined_f.flush()
+        if args.stdout:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+        if out_pages is not None:
+            out_pages.append((page_no, out))
+
         count = sum(1 for line in lines_of(out) if line["text"].strip())
         log(f"page {page_no}/{n} ({i}/{len(pages)}): {count} line(s)", args.quiet)
-        out_pages.append((page_no, out))
+    combined_f.close()
     close()
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    text = format_text(out_pages)
-    page_files = []
-    for page_no, blocks in out_pages:
-        page = format_page_text(blocks)
-        path = out_dir / f"page-{page_no:04d}.txt"
-        path.write_text(page + ("\n" if page else ""), encoding="utf-8")
-        page_files.append(path)
-
-    combined = out_dir / f"{args.pdf.stem}.txt"
-    combined.write_text(text, encoding="utf-8")
-    log(f"wrote {len(page_files)} page file(s) to {out_dir}", args.quiet)
+    log(f"wrote {len(pages)} page file(s) to {out_dir}", args.quiet)
     log(f"  text {combined}", args.quiet)
 
     if args.xml:
@@ -839,8 +832,6 @@ def main(argv=None):
         path.write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         log(f"  JSON {path}", args.quiet)
 
-    if args.stdout:
-        sys.stdout.write(text)
     return 0
 
 

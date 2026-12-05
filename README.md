@@ -202,7 +202,10 @@ made, and the reading is written there:
   number; a scanned PDF does not carry the manuscript's own folio numbers.
 - `--json`: `book.json`, with each page, block and line, its confidence, baseline and outline.
 
-`--out-dir DIR` writes to another folder, and `--stdout` also prints the combined text. `--layout tripatha` or
+Each page's text file, and the combined text, are written as that page is read: a long run leaves usable output even
+if it is interrupted. The XML and JSON are whole-book files and are written when every selected page has been read.
+
+`--out-dir DIR` writes to another folder, and `--stdout` also prints the combined text as it is read. `--layout tripatha` or
 `panchapatha` reads a commentary page's blocks, `--no-lm` and `--no-spaces` turn off the model pack's LM and spacer,
 and `--pages 3-10,14` selects pages. `manuscribe-models/README.md` has the full list of switches.
 
