@@ -23,6 +23,7 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 | `train_printed_ocr.py --run printed1` | Trains the printed-book recogniser from scratch with the pack's CRNN (pieces warm-up, then whole lines, spaces kept), scores validation and test greedily and with `data/lm/20261128b`, writes `data/printed_ocr/models/<run>/` |
 | `printed_ocr_score.py --run printed1` | Re-scores a run in dataset order (the faster width-sorted evaluation writes per-source/per-page tables out of order), caches the recogniser's logits for the LM sweep, and rewrites `metrics.json`, `predictions_*.tsv` and `logits_*.pt` |
 | `printed_ocr_lm_sweep.py --run printed1 --best-on-test` | Sweeps the language model's `alpha` and `beta` on precomputed validation logits with the 0.7/0.3 lexica/own mixture fixed; scores the best setting on the test lines and writes `lm_tuning.json` |
+| `printed_ocr_review.py --pack ... --out ...` | Reads every validation and test line through the exported pack (or reuses `predictions_pack.tsv`), then writes an HTML review sorted worst first: line image linked from its original Surya folder with a relative path, truth, greedy and LM readings, highlighting of differences, space markers, and filters by split/source/page/sort/minimum length/search |
 | `export_printed_onnx.py --rec ... --lm ...` | Exports that recogniser as a small ONNX pack with only the recogniser and the 0.7/0.3 language-model mixture (no segmenter or spacer), takes `alpha`/`beta` from the run's `lm_tuning.json`, checks it against PyTorch at several widths, and writes the manifest |
 | `verify_printed_pack.py --pack ...` | Checks a finished pack as a caller would: every hash against the manifest, the ONNX opset and input/output shapes, then all held-out test lines through ONNX with the pack's own `pipeline.json`, against PyTorch and with the pack's LM |
 | `rows_fixtures.py` | Row-finder fixtures for Manuscribe's JavaScript port (`app/js/recogrows.js`, checked by `tests/t-recog-conformance.js`): about forty pages chosen with a fixed seed (every layout, the hard block pages of `block_counts.tsv`, pages where a commentary row is left out, pages that reach the rarer branches), each with its grey page, Kraken's lines and `reference.rows`' output, in `data/fixtures/rows/` |
@@ -53,7 +54,10 @@ CER with the LM). Some of the remaining error is in the supplied labels: on seve
 the image while the Surya label does not, so treat the scores as agreement with those labels, not with a proof-read text.
 The pack is `data/model_pack/pack-20261206-print-p2` (recogniser, chars, `pipeline.json`, the two LM files and the
 manifest; 29 MB), verified by `verify_printed_pack.py` at 555/555 identical greedy readings and a largest ONNX/PyTorch
-logit difference of 1.8e-05.
+logit difference of 1.8e-05. `printed_ocr_review.py` writes `data/printed_ocr/review_printed1.html`, which shows every
+validation and test line worst first with its image linked from the original Surya folder, the label, both readings,
+and the differences highlighted; it is the quickest way to see that several of the worst lines are label errors rather
+than reading errors.
 
 ## experiments/lm — reading with a language model (2026-11-25)
 
