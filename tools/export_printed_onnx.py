@@ -1,0 +1,179 @@
+"""Export the printed-book recogniser as a small ONNX model pack (recogniser + language model only).
+
+The full Manuscribe packs also carry a page segmenter and a word spacer. A printed book does not
+need either: its lines are cut by the caller, and the recogniser learns word spaces itself. This
+script writes a pack with
+
+    recogniser.onnx          the CRNN, opset 17, input "x", output "y", dynamic batch and width
+    recogniser_chars.json    class k + 1 is chars[k]; 0 is the CTC blank
+    pipeline.json            the parameters shared with the pipeline (recogniser height/stride, LM)
+    lexica.bin.gz, own.bin.gz  the language model, mixed 0.7 / 0.3 as data/lm/20261128b/lm.json says
+    manifest.json            hashes, provenance, the ONNX/PyTorch difference, scores, licence
+
+It checks the exported graph against PyTorch at several widths, and reads real held-out lines with
+both, greedy and with the language model.
+
+Run from the project folder (needs onnx and onnxruntime):
+
+    PYTHONPATH=. .venv-onnx/bin/python tools/export_printed_onnx.py \
+        --rec data/printed_ocr/models/printed1/best.pt \
+        --lm data/lm/20261128b \
+        --pack pack-20261206-print-p2
+"""
+import argparse
+import datetime
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+
+from msocr.export_onnx import LICENCES, export, sha256
+from msocr.recognizer import load_model, to_tensor
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+
+
+def test_widths(net, path):
+    """Run the ONNX graph at several widths and a batch of two; return the largest difference."""
+    import onnxruntime as ort
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    worst = 0.0
+    net.eval()
+    with torch.no_grad():
+        for n, w in ((1, 200), (1, 600), (1, 1800), (2, 900)):
+            x = torch.rand(n, 1, 48, w)
+            ref = net(x).numpy()
+            got = sess.run(None, {"x": x.numpy()})[0]
+            worst = max(worst, float(np.abs(ref - got).max()))
+    return worst
+
+
+def real_lines(data, count=3):
+    """First few held-out test lines from the prepared set."""
+    recs = [json.loads(line) for line in (Path(data) / "dataset.jsonl").read_text(encoding="utf-8").splitlines()]
+    recs = [r for r in recs if r["split"] == "test"][:count]
+    out = []
+    for r in recs:
+        with Image.open(r["image"]) as im:
+            out.append((r, to_tensor(im)))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rec", default="data/printed_ocr/models/printed1/best.pt")
+    ap.add_argument("--lm", default="data/lm/20261128b")
+    ap.add_argument("--data", default="data/printed_ocr")
+    ap.add_argument("--pack", default=None, help="pack folder name (default pack-<date>-print-p2)")
+    ap.add_argument("--overwrite", action="store_true")
+    a = ap.parse_args()
+
+    day = f"{datetime.date.today():%Y%m%d}"
+    name = a.pack or f"pack-{day}-print-p2"
+    out = DATA / "model_pack" / name
+    if out.exists() and not a.overwrite:
+        raise SystemExit(f"{out} exists; choose another --pack or pass --overwrite")
+    out.mkdir(parents=True, exist_ok=True)
+
+    rec_path = Path(a.rec)
+    net, chars, ck = load_model(rec_path)
+    net.eval()
+    print(f"[export] recogniser {rec_path} (pass {ck.get('pass')}, validation CER {ck.get('val_cer'):.2f}%)")
+    diff = export(net, torch.rand(1, 1, 48, 1800), str(out / "recogniser.onnx"),
+                  {"x": {0: "n", 3: "w"}, "y": {0: "n", 1: "t"}})
+    print(f"  recogniser.onnx: {os.path.getsize(out / 'recogniser.onnx') / 1e6:.1f} MB, "
+          f"max |torch - onnx| {diff:.1e} on the export input")
+    wdiff = test_widths(net, str(out / "recogniser.onnx"))
+    print(f"  checked at widths 200, 600, 1800 and batch 2: max |torch - onnx| {wdiff:.1e}")
+
+    (out / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
+    shutil.copy(ROOT / "msocr" / "pipeline.json", out / "pipeline.json")
+
+    # the language model, its files and the mixture's weights
+    lm_dir = Path(a.lm)
+    lm_spec = json.loads((lm_dir / "lm.json").read_text(encoding="utf-8"))
+    comps = []
+    for c in lm_spec["components"]:
+        shutil.copy(lm_dir / c["file"], out / c["file"])
+        comps.append(dict(c, sha256=sha256(out / c["file"]), bytes=os.path.getsize(out / c["file"]),
+                          licence=LICENCES["lm"]))
+    print(f"  language model: {lm_dir.name} (" + ", ".join(f"{c['name']} {c['weight']:.1f}" for c in comps) + ")")
+
+    # real held-out lines through PyTorch and ONNX, greedy and with the LM
+    import onnxruntime as ort
+    from msocr import lm as L
+    from msocr.recognizer import decode
+    from rapidfuzz.distance import Levenshtein
+    sess = ort.InferenceSession(str(out / "recogniser.onnx"), providers=["CPUExecutionProvider"])
+    mix = L.load_dir(lm_dir)
+    samples = real_lines(a.data, 5)
+    same = 0
+    lm_same = 0
+    for rec, x in samples:
+        with torch.no_grad():
+            ref = net(x[None, None])[0].numpy()
+        got = sess.run(None, {"x": x[None, None].numpy()})[0][0]
+        rg, og = decode(ref, chars), decode(got, chars)
+        rlm, olm = L.decode(ref, chars, mix)[0], L.decode(got, chars, mix)[0]
+        same += rg == og
+        lm_same += rlm == olm
+        print(f"  {rec['id']}")
+        print(f"    truth : {rec['text'][:90]}")
+        print(f"    greedy: {rg[:90]}  (torch {'=' if rg == og else '!='} onnx)")
+        print(f"    + LM  : {rlm[:90]}  (torch {'=' if rlm == olm else '!='} onnx)")
+    print(f"  ONNX/PyTorch readings identical: greedy {same}/{len(samples)}, with LM {lm_same}/{len(samples)}")
+
+    report = {}
+    if (Path(a.data) / "report.json").exists():
+        report = json.loads((Path(a.data) / "report.json").read_text(encoding="utf-8"))
+    metrics = {}
+    if (rec_path.parent / "metrics.json").exists():
+        metrics = json.loads((rec_path.parent / "metrics.json").read_text(encoding="utf-8"))
+
+    models = {"recogniser": {
+        "file": "recogniser.onnx", "source": os.path.relpath(rec_path, ROOT), "max_diff_from_pytorch": wdiff,
+        "pass": ck.get("pass"), "val_cer": ck.get("val_cer"), "val_ger": ck.get("val_ger"),
+        "chars": "recogniser_chars.json", "classes": len(chars) + 1,
+        "word_spaces": "kept in the training text and in the alphabet (one space class); the recogniser predicts word spaces itself",
+        "input": {"name": "x", "dtype": "float32", "shape": [1, 1, 48, "w"],
+                  "meaning": "a line image in grey, ink high (1 - grey/255), scaled to height 48 (width at least 8), as msocr.reference.recogniser_input does"},
+        "output": {"name": "y", "dtype": "float32", "shape": [1, "t", len(chars) + 1],
+                   "meaning": "logits per column (one for every 4 input columns); class 0 is the CTC blank, class k + 1 is chars[k]"},
+        "sha256": sha256(out / "recogniser.onnx"), "bytes": os.path.getsize(out / "recogniser.onnx"),
+        "licence": LICENCES["recogniser"]}}
+    lm = {"source": os.path.relpath(lm_dir, ROOT), "built": lm_spec["built"], "order": lm_spec["order"],
+          "components": comps, "decoding": lm_spec["decoding"],
+          "meaning": "character 6-grams over the Devanagari letters (daṇḍas, digits, marks and spaces one boundary symbol), mixed by weight; a line is read by pipeline.json's prefix beam search (msocr/lm.py, Manuscribe's recoglm.js)"}
+    manifest = {
+        "pack": name, "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "pipeline_version": 2, "variant": "printed-book",
+        "about": "Printed Devanagari line recogniser. No segmenter and no word spacer: cut lines first, then read each with recogniser.onnx and, unless a greedy reading is wanted, the language model.",
+        "runtime": "ONNX Runtime; opset 17",
+        "models": models,
+        "lm": lm,
+        "training": {
+            "data": str(a.data),
+            "sources": report.get("sources"),
+            "kept": report.get("kept"), "pages": report.get("pages"), "characters": report.get("characters"),
+            "rejected": report.get("rejected"), "policy": report.get("policy"),
+            "splits": report.get("splits"),
+            "scores": metrics,
+        },
+        "files": {f: sha256(out / f) for f in ("pipeline.json", "recogniser_chars.json")},
+        "licence": f"weights: {LICENCES['recogniser']}; language model: {LICENCES['lm']}; training data: the printed Devanagari line pairs supplied for this pack (ABCH commentary and Mahabhashya Surya CTC sets)",
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    print(f"  recogniser classes: {len(chars) + 1} ({len(chars)} characters + blank)")
+    print(f"  manifest: {out / 'manifest.json'}")
+    print(f"[export] {out}")
+
+
+if __name__ == "__main__":
+    main()
