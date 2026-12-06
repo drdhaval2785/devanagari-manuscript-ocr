@@ -24,8 +24,11 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 | `printed_ocr_score.py --run printed1` | Re-scores a run in dataset order (the faster width-sorted evaluation writes per-source/per-page tables out of order), caches the recogniser's logits for the LM sweep, and rewrites `metrics.json`, `predictions_*.tsv` and `logits_*.pt` |
 | `printed_ocr_lm_sweep.py --run printed1 --best-on-test` | Sweeps the language model's `alpha` and `beta` on precomputed validation logits with the 0.7/0.3 lexica/own mixture fixed; scores the best setting on the test lines and writes `lm_tuning.json` |
 | `printed_ocr_review.py --pack ... --out ...` | Reads every validation and test line through the exported pack (or reuses `predictions_pack.tsv`), then writes an HTML review sorted worst first: line image linked from its original Surya folder with a relative path, truth, greedy and LM readings, highlighting of differences, space markers, and filters by split/source/page/sort/minimum length/search |
-| `export_printed_onnx.py --rec ... --lm ...` | Exports that recogniser as a small ONNX pack with only the recogniser and the 0.7/0.3 language-model mixture (no segmenter or spacer), takes `alpha`/`beta` from the run's `lm_tuning.json`, checks it against PyTorch at several widths, and writes the manifest |
-| `verify_printed_pack.py --pack ...` | Checks a finished pack as a caller would: every hash against the manifest, the ONNX opset and input/output shapes, then all held-out test lines through ONNX with the pack's own `pipeline.json`, against PyTorch and with the pack's LM |
+| `printed_seg_prepare.py [--force]` | Makes the printed-page segmentation set from the two PDFs and the Surya line boxes: renders each PDF page at 200 dpi, turns every box into a baseline and an outline, drops exact duplicate boxes, leaves out the one blank page, and splits whole pages 80/10/10 per book into `data/printed_seg/` (`pages/`, `gt/`, `splits.json`, `report.json`) |
+| `train_printed_seg.py --run printseg1` | Trains a printed-page U-Net with the same network, target maps and augmentations as `tseg1`/`tseg-latn1`, at 960 px with 512 px crops, from random weights; keeps the pass with the best one-to-one line F1 on the 18 validation pages and writes `train.log`, `history.csv`, `best.pt`, `last.pt`, `metrics.json` under `data/printed_seg/models/<run>/` |
+| `printed_seg_eval.py --model ... --split test` | Scores a segmenter on held-out pages: baseline agreement, and one-to-one line/box precision, recall and F1 against the Surya boxes, per page and per book; writes `eval_<split>.json` beside the checkpoint |
+| `export_printed_onnx.py --rec ... --seg ... --lm ...` | Exports a printed-book ONNX pack: the printed-page segmenter (`printseg1` by default, `--no-segmenter` leaves it out, `--seg-order xycut` reads two-column pages in column order), the recogniser and the 0.7/0.3 language-model mixture (no spacer); sets the printed page height and script in the manifest, takes `alpha`/`beta` from the run's `lm_tuning.json`, checks both networks against PyTorch at several widths, and writes the manifest |
+| `verify_printed_pack.py --pack ...` | Checks a finished pack as a caller would: every hash against the manifest, both ONNX graphs' opset and input/output shapes, page height/script/column order, the segmenter against PyTorch at several widths, then all held-out test lines through ONNX with the pack's own `pipeline.json`, against PyTorch and with the pack's LM |
 | `rows_fixtures.py` | Row-finder fixtures for Manuscribe's JavaScript port (`app/js/recogrows.js`, checked by `tests/t-recog-conformance.js`): about forty pages chosen with a fixed seed (every layout, the hard block pages of `block_counts.tsv`, pages where a commentary row is left out, pages that reach the rarer branches), each with its grey page, Kraken's lines and `reference.rows`' output, in `data/fixtures/rows/` |
 | `fixtures/render_synthetic.js`, `fixtures/synthetic_page_1.png` | The public synthetic page for the stage fixtures (`python -m msocr.fixtures --synthetic`): printed Devanagari without word spaces, shaped by Chrome |
 | `js_sweep/sweep.py`, `js_sweep/server.js` | The JavaScript row and block finders (Manuscribe's `app/js/recogrows.js`) against the reference on every segmented text page: 2026-11-24, 3,497 pages (Kraken's lines) and 71 (the U-Net's), all exact. Run before every release and after any change to `align.py`, `blocks.py` or `recogrows.js` (about 25 min; results in `data/benchmarks/js_sweep/`) |
@@ -33,13 +36,26 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 
 `../backups/code/` keeps earlier versions of the pipeline's code, from before the project was under version control.
 
-## printed_ocr — the printed-book recogniser (2026-12-06)
+## printed_ocr — the printed-book pack (2026-12-06)
 
 A recogniser for printed Devanagari books, separate from the manuscript packs and trained from random weights with the
 same CRNN as `pack-20261128b-p2-s1` (48 px high, stride 4, two BiLSTM layers). The pairs are Surya's CTC lines from
 ABCH's commentary and Mahabhashya, filtered as `printed_ocr_prepare.py` describes and split by page, 80/10/10 per source:
 5,558 lines from 146 pages, 100 characters including a space class. Word spaces are kept, so this recogniser predicts
-them itself (the manuscript packs leave spacing to `spacer`). It needs no segmenter either: callers cut lines first.
+them itself (the manuscript packs leave spacing to `spacer`).
+
+The pack's `segmenter.onnx` is `printseg1`, a U-Net trained on printed pages, not manuscripts. `printed_seg_prepare.py`
+rendered the two source PDFs at 200 dpi and took every Surya box as a line: 181 pages and 8,653 boxes after dropping one
+blank page and 210 duplicate Mahabhashya rows, split 145 train / 18 validation / 18 test pages. `train_printed_seg.py`
+trains it from random weights at 960 px with the tseg1/tseg-latn1 target maps and augmentations, keeping the pass with the
+best one-to-one line F1 on validation. On the 18 held-out test pages it scores baseline F1 0.996 and line
+precision 0.981 / recall 0.986 / F1 0.983; validation is baseline 0.989 and lines P 0.947 / R 0.983 / F1 0.960. The Latin
+`tseg-latn1`, by comparison, scores line F1 0.967 on those test pages and 0.929 on validation. The pack draws pages at
+their printed height (median 1,920 px, not the old fallback 685) and, with `--seg-order xycut`, reads the pieces of a
+two-column page in column order; on test page ABCH 96 that gives 70 lines against 32 for the linear row finder. The
+segmenter is trained for book-page scale: the 700 px synthetic fixture, whose nine lines are far larger than type in
+these books, is cut into many pieces and is not a useful test of this model. `--no-segmenter` still writes the earlier
+recogniser-only pack.
 
 Run `printed1` trained for 20 passes (pieces warm-up, then whole lines; best at pass 12) and scored:
 
@@ -52,12 +68,12 @@ The LM is `data/lm/20261128b` (lexica 0.7, own 0.3) with `alpha` 0.2 and `beta` 
 pipeline defaults (0.4 and 1.0) score 6.81/8.82 on test. ABCH reads better than Mahabhashya (test 4.31% against 10.43%
 CER with the LM). Some of the remaining error is in the supplied labels: on several pages the model's reading matches
 the image while the Surya label does not, so treat the scores as agreement with those labels, not with a proof-read text.
-The pack is `data/model_pack/pack-20261206-print-p2` (recogniser, chars, `pipeline.json`, the two LM files and the
-manifest; 29 MB), verified by `verify_printed_pack.py` at 555/555 identical greedy readings and a largest ONNX/PyTorch
-logit difference of 1.8e-05. `printed_ocr_review.py` writes `data/printed_ocr/review_printed1.html`, which shows every
-validation and test line worst first with its image linked from the original Surya folder, the label, both readings,
-and the differences highlighted; it is the quickest way to see that several of the worst lines are label errors rather
-than reading errors.
+The pack is `data/model_pack/pack-20261206-print-p2` (segmenter, recogniser, chars, `pipeline.json`, the two LM files
+and the manifest; 36 MB), verified by `verify_printed_pack.py` at 555/555 identical greedy readings, a largest
+ONNX/PyTorch logit difference of 1.8e-05, and a segmenter graph within 2.6e-06 of PyTorch at widths 320/640/1456 and
+batch 2. `printed_ocr_review.py` writes `data/printed_ocr/review_printed1.html`, which shows every validation and test
+line worst first with its image linked from the original Surya folder, the label, both readings, and the differences
+highlighted; it is the quickest way to see that several of the worst lines are label errors rather than reading errors.
 
 ## experiments/lm — reading with a language model (2026-11-25)
 
