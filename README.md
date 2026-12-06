@@ -22,6 +22,10 @@ learns from CC BY-SA texts); packs made before then are CC BY-SA 4.0 throughout.
   U-Net finds the lines on a page (`tseg1`, the default of `segment` since 2026-11-24; Kraken with `--kraken`), our
   own PyTorch model reads them, and a character language model of Sanskrit (`msocr.lm`) helps it choose between
   letters.
+- A separate printed-book recogniser (printed1, 2026-12-06) reads cut lines of printed Devanagari, word spaces
+  included, with no segmenter or spacer: trained from random weights on 5,558 Surya line pairs from ABCH's commentary
+  and Mahabhashya, 7.13 % of characters wrong on its held-out test pages, 6.71 % with the same language model mixed
+  0.7 / 0.3 (`pack-20261206-print-p2`, `tools/README.md`).
 - The first recogniser was trained on one manuscript (`LDII_85885`) from its TEI transcription: run3,
   1.70% character error rate on test pages it never saw, its lines found by Kraken.
 - `LDII_19634` read in full with a model fine-tuned on corrected pages of its hand (ft3, about 1%);

@@ -21,13 +21,39 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 | `muktabodha_unaligned.py [--model M] [ms ...]` | The Muktabodha pages whose rows could not be paired with the e-text: their lines cut and kept as unaligned training material (no text), for the segmenter only |
 | `printed_ocr_prepare.py [--out data/printed_ocr]` | Makes the printed-book line set from the Surya CTC pairs: keeps lines whose .txt is at least 60 bytes, whose characters are Devanagari/space/punctuation, and whose words do not start with ग्र; splits by page 80/10/10 per source; writes `dataset.jsonl`, `splits.json`, `report.json` |
 | `train_printed_ocr.py --run printed1` | Trains the printed-book recogniser from scratch with the pack's CRNN (pieces warm-up, then whole lines, spaces kept), scores validation and test greedily and with `data/lm/20261128b`, writes `data/printed_ocr/models/<run>/` |
-| `export_printed_onnx.py --rec ... --lm ...` | Exports that recogniser as a small ONNX pack with only the recogniser and the 0.7/0.3 language-model mixture (no segmenter or spacer), checks it against PyTorch at several widths, and writes the manifest |
+| `printed_ocr_score.py --run printed1` | Re-scores a run in dataset order (the faster width-sorted evaluation writes per-source/per-page tables out of order), caches the recogniser's logits for the LM sweep, and rewrites `metrics.json`, `predictions_*.tsv` and `logits_*.pt` |
+| `printed_ocr_lm_sweep.py --run printed1 --best-on-test` | Sweeps the language model's `alpha` and `beta` on precomputed validation logits with the 0.7/0.3 lexica/own mixture fixed; scores the best setting on the test lines and writes `lm_tuning.json` |
+| `export_printed_onnx.py --rec ... --lm ...` | Exports that recogniser as a small ONNX pack with only the recogniser and the 0.7/0.3 language-model mixture (no segmenter or spacer), takes `alpha`/`beta` from the run's `lm_tuning.json`, checks it against PyTorch at several widths, and writes the manifest |
+| `verify_printed_pack.py --pack ...` | Checks a finished pack as a caller would: every hash against the manifest, the ONNX opset and input/output shapes, then all held-out test lines through ONNX with the pack's own `pipeline.json`, against PyTorch and with the pack's LM |
 | `rows_fixtures.py` | Row-finder fixtures for Manuscribe's JavaScript port (`app/js/recogrows.js`, checked by `tests/t-recog-conformance.js`): about forty pages chosen with a fixed seed (every layout, the hard block pages of `block_counts.tsv`, pages where a commentary row is left out, pages that reach the rarer branches), each with its grey page, Kraken's lines and `reference.rows`' output, in `data/fixtures/rows/` |
 | `fixtures/render_synthetic.js`, `fixtures/synthetic_page_1.png` | The public synthetic page for the stage fixtures (`python -m msocr.fixtures --synthetic`): printed Devanagari without word spaces, shaped by Chrome |
 | `js_sweep/sweep.py`, `js_sweep/server.js` | The JavaScript row and block finders (Manuscribe's `app/js/recogrows.js`) against the reference on every segmented text page: 2026-11-24, 3,497 pages (Kraken's lines) and 71 (the U-Net's), all exact. Run before every release and after any change to `align.py`, `blocks.py` or `recogrows.js` (about 25 min; results in `data/benchmarks/js_sweep/`) |
 | `experiments/align_commentary_v7c.py` | A version of `msocr/align.py` with the stem/pen/density commentary rule (2026-11-24); set aside because it changed 7 of 155 pages the review had passed. Kept for its `_hand` (row-own ink threshold that counts red ink, smooth stem length) |
 
 `../backups/code/` keeps earlier versions of the pipeline's code, from before the project was under version control.
+
+## printed_ocr — the printed-book recogniser (2026-12-06)
+
+A recogniser for printed Devanagari books, separate from the manuscript packs and trained from random weights with the
+same CRNN as `pack-20261128b-p2-s1` (48 px high, stride 4, two BiLSTM layers). The pairs are Surya's CTC lines from
+ABCH's commentary and Mahabhashya, filtered as `printed_ocr_prepare.py` describes and split by page, 80/10/10 per source:
+5,558 lines from 146 pages, 100 characters including a space class. Word spaces are kept, so this recogniser predicts
+them itself (the manuscript packs leave spacing to `spacer`). It needs no segmenter either: callers cut lines first.
+
+Run `printed1` trained for 20 passes (pieces warm-up, then whole lines; best at pass 12) and scored:
+
+| lines | greedy CER | greedy GER | + LM CER | + LM GER |
+|---|---|---|---|---|
+| validation, 585 | 7.74% | 10.66% | 7.45% | 9.64% |
+| test, 555 | 7.13% | 9.90% | 6.71% | 8.76% |
+
+The LM is `data/lm/20261128b` (lexica 0.7, own 0.3) with `alpha` 0.2 and `beta` 0.75, chosen on validation; the
+pipeline defaults (0.4 and 1.0) score 6.81/8.82 on test. ABCH reads better than Mahabhashya (test 4.31% against 10.43%
+CER with the LM). Some of the remaining error is in the supplied labels: on several pages the model's reading matches
+the image while the Surya label does not, so treat the scores as agreement with those labels, not with a proof-read text.
+The pack is `data/model_pack/pack-20261206-print-p2` (recogniser, chars, `pipeline.json`, the two LM files and the
+manifest; 29 MB), verified by `verify_printed_pack.py` at 555/555 identical greedy readings and a largest ONNX/PyTorch
+logit difference of 1.8e-05.
 
 ## experiments/lm — reading with a language model (2026-11-25)
 

@@ -10,6 +10,9 @@ script writes a pack with
     lexica.bin.gz, own.bin.gz  the language model, mixed 0.7 / 0.3 as data/lm/20261128b/lm.json says
     manifest.json            hashes, provenance, the ONNX/PyTorch difference, scores, licence
 
+The decoding weights come from the run's lm_tuning.json when it exists (alpha and beta tuned on the
+printed validation lines), unless --alpha/--beta say otherwise; pipeline.json is written with them.
+
 It checks the exported graph against PyTorch at several widths, and reads real held-out lines with
 both, greedy and with the language model.
 
@@ -71,6 +74,10 @@ def main():
     ap.add_argument("--lm", default="data/lm/20261128b")
     ap.add_argument("--data", default="data/printed_ocr")
     ap.add_argument("--pack", default=None, help="pack folder name (default pack-<date>-print-p2)")
+    ap.add_argument("--alpha", type=float, default=None,
+                    help="language-model weight for the pack (default: the run's lm_tuning.json best, else pipeline.json)")
+    ap.add_argument("--beta", type=float, default=None,
+                    help="per-character bonus for the pack (default: the run's lm_tuning.json best, else pipeline.json)")
     ap.add_argument("--overwrite", action="store_true")
     a = ap.parse_args()
 
@@ -93,7 +100,27 @@ def main():
     print(f"  checked at widths 200, 600, 1800 and batch 2: max |torch - onnx| {wdiff:.1e}")
 
     (out / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
-    shutil.copy(ROOT / "msocr" / "pipeline.json", out / "pipeline.json")
+
+    # decoding parameters: the pipeline's, overridden by the run's validation tuning and the command line
+    pipe = json.loads((ROOT / "msocr" / "pipeline.json").read_text(encoding="utf-8"))
+    tuning = {}
+    tuning_path = rec_path.parent / "lm_tuning.json"
+    if tuning_path.exists():
+        tuning = json.loads(tuning_path.read_text(encoding="utf-8"))
+    lm_prm = {k: pipe["lm"][k] for k in ("alpha", "beta", "beam", "prune", "boundary_repeat")}
+    if "best" in tuning:
+        lm_prm.update(alpha=tuning["best"]["alpha"], beta=tuning["best"]["beta"])
+    if a.alpha is not None:
+        lm_prm["alpha"] = a.alpha
+    if a.beta is not None:
+        lm_prm["beta"] = a.beta
+    pipe["lm"]["alpha"] = lm_prm["alpha"]
+    pipe["lm"]["beta"] = lm_prm["beta"]
+    if tuning:
+        pipe["lm"]["tuned_on"] = "the printed validation lines; see the pack manifest's lm.tuning"
+    (out / "pipeline.json").write_text(json.dumps(pipe, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"  decoding: alpha {lm_prm['alpha']}, beta {lm_prm['beta']}"
+          + (f" (from {tuning_path.name})" if tuning else " (pipeline defaults)"))
 
     # the language model, its files and the mixture's weights
     lm_dir = Path(a.lm)
@@ -112,6 +139,7 @@ def main():
     from rapidfuzz.distance import Levenshtein
     sess = ort.InferenceSession(str(out / "recogniser.onnx"), providers=["CPUExecutionProvider"])
     mix = L.load_dir(lm_dir)
+    prm = dict(lm_prm)
     samples = real_lines(a.data, 5)
     same = 0
     lm_same = 0
@@ -120,7 +148,7 @@ def main():
             ref = net(x[None, None])[0].numpy()
         got = sess.run(None, {"x": x[None, None].numpy()})[0][0]
         rg, og = decode(ref, chars), decode(got, chars)
-        rlm, olm = L.decode(ref, chars, mix)[0], L.decode(got, chars, mix)[0]
+        rlm, olm = L.decode(ref, chars, mix, prm)[0], L.decode(got, chars, mix, prm)[0]
         same += rg == og
         lm_same += rlm == olm
         print(f"  {rec['id']}")
@@ -148,7 +176,11 @@ def main():
         "sha256": sha256(out / "recogniser.onnx"), "bytes": os.path.getsize(out / "recogniser.onnx"),
         "licence": LICENCES["recogniser"]}}
     lm = {"source": os.path.relpath(lm_dir, ROOT), "built": lm_spec["built"], "order": lm_spec["order"],
-          "components": comps, "decoding": lm_spec["decoding"],
+          "components": comps, "decoding": prm,
+          "tuning": ({"source": os.path.relpath(tuning_path, ROOT), "split": tuning.get("split"),
+                      "lines": tuning.get("full_lines"), "weights_fixed": tuning.get("weights"),
+                      "default": tuning.get("default"), "best": tuning.get("best"),
+                      "test": tuning.get("test")} if tuning else None),
           "meaning": "character 6-grams over the Devanagari letters (daṇḍas, digits, marks and spaces one boundary symbol), mixed by weight; a line is read by pipeline.json's prefix beam search (msocr/lm.py, Manuscribe's recoglm.js)"}
     manifest = {
         "pack": name, "created": datetime.datetime.now().isoformat(timespec="seconds"),

@@ -92,12 +92,20 @@ def lm_pairs(net, samples, chars, mix, device, label="", every=25):
     return out
 
 
+def in_sample_order(samples, pairs):
+    """evaluate() returns lines in width order; put them back in the samples' order."""
+    by_name = {p[2]: p for p in pairs}
+    return [by_name[s[2]] for s in samples]
+
+
 def score(pairs):
     cer = 100.0 * sum(Levenshtein.distance(p, t) for p, t, _ in pairs) / max(1, sum(len(t) for _, t, _ in pairs))
     return cer, ger(pairs)
 
 
 def write_predictions(path, samples, greedy, lm):
+    greedy = in_sample_order(samples, greedy)
+    lm = in_sample_order(samples, lm)
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f, delimiter="\t")
         w.writerow(["id", "source", "page", "split", "truth", "greedy", "lm", "greedy_cer", "lm_cer", "greedy_ger", "lm_ger"])
@@ -318,13 +326,15 @@ def main():
     for split, pairs in (("val", val_pairs), ("test", test_pairs)):
         per_source = {}
         samples = val_lines if split == "val" else test_lines
+        by_name = {p[2]: p for p in pairs}
         for source in sorted({s[3] for s in samples}):
-            idx = [i for i, s in enumerate(samples) if s[3] == source]
-            ps = [pairs[i] for i in idx]
+            names = [s[2] for s in samples if s[3] == source]
+            ps = [by_name[n] for n in names]
             per_source[source] = {"lines": len(ps), "cer": score(ps)[0], "ger": score(ps)[1]}
             if mix is not None:
                 lp = lm_val if split == "val" else lm_test
-                ps = [lp[i] for i in idx]
+                lm_by_name = {p[2]: p for p in lp}
+                ps = [lm_by_name[n] for n in names]
                 per_source[source]["lm_cer"] = score(ps)[0]
                 per_source[source]["lm_ger"] = score(ps)[1]
         metrics["greedy"][split]["per_source"] = per_source
