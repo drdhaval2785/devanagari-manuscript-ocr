@@ -43,10 +43,15 @@ line between neighbours only if there is room (≥0.55 pitch each side) and ink 
 Blocks (`msocr/blocks.py`) use the same squaring per column.
 
 Result on the Pollock corpus: the five corrected MB_00002 pages give exactly their
-15/16/14/16/15 rows, and MB_00005 went from 788 lines to 958 with mean confidence
-86→93. Treat a page whose pieces are too tall (tseg merged two manuscript lines into
-one piece) as still bad: the row finder cannot split a merged band. Example:
-`MB_00005 000005_00026_1` (second smaller-hand column → 20 rows).
+15/16/14/16/15 rows; MB_00001 went from 516 to 590 read lines (conf 91.7→92.3) and
+MB_00005 from 788 to 958 (conf 86→93); MB_00002 241→251. Treat a page whose pieces are
+too tall (tseg merged two manuscript lines into one piece) as still bad: the row finder
+cannot split a merged band. Example: `MB_00005 000005_00026_1` (second smaller-hand
+column → 20 rows).
+
+The row finder is segmentation-agnostic. MB_00001 kept Kraken `seg` when it was re-read
+(its five corrected pages were cut from `seg`, and mixing segmentations would orphan
+them); MB_00002/MB_00005 use `seg_torch`.
 
 ## 0. Inspect the input before touching anything
 
