@@ -49,8 +49,9 @@ def _image_name_rv(num):
 # images by msocr/muktabodha.py): training_data/<text>/<commentary>/manuscripts/<library>_<n>/ beside the corpus, the
 # transcription at training_data/<text>/<commentary>/transcriptions/<id>.xml, registered with it when it is there.
 TRAINING = CORPUS.parent / "training_data"
-LIBRARIES = ("LDII", "AKGM", "RTJ", "UPSS")     # LDII and AKGM as below; RTJ = Shri Raghunath Temple MSS Library, Jammu;
-                                                # UPSS = Uttar Pradesh Sanskrit Sansthan, Lucknow
+LIBRARIES = ("LDII", "AKGM", "RTJ", "UPSS", "MB")     # LDII and AKGM as below; RTJ = Shri Raghunath Temple MSS Library, Jammu;
+                                                # UPSS = Uttar Pradesh Sanskrit Sansthan, Lucknow;
+                                                # MB = Mahabharata commentaries (Pollock photographs, training_data)
 
 
 def _discover():
