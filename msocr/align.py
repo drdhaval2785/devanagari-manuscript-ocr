@@ -170,8 +170,10 @@ def _to_the_ink(gray, dets, bx0, bx1, pitch, width, notes):
     """The text block widened to where the page's own ink ends. Kraken's line pieces often stop short of the writing
     (a hand broken into word-sized pieces most of all), and the block, taken from their median ends, then cuts the
     first and last letters off every line. Across the band of the text lines, the block is pushed out, column by
-    column, while there is writing; it stops at a rule drawn down the page or at a blank gap wider than half a line
-    pitch (what parts the text from a marginal note), and goes at most a sixth of the width beyond Kraken's lines.
+    column, while there is writing; it stops at a rule drawn down the page behind which the writing has stopped
+    for a blank gap (a scribe writing through the frame carries it past the rule), or at a blank gap wider than
+    half a line pitch (what parts the text from a marginal note), and goes at most a third of the width beyond
+    the segmenter's lines.
     -> (bx0, bx1, left rule or None, right rule or None)"""
     inside = [d for d in dets if bx0 <= (d["x0"] + d["x1"]) / 2 <= bx1]
     if not inside or gray is None:
@@ -195,7 +197,7 @@ def _to_the_ink(gray, dets, bx0, bx1, pitch, width, notes):
     if ref <= 0:
         return bx0, bx1, None, None
     is_rule = dark >= 0.8                                              # writing reaches 0.6 at most
-    gap_max, reach = int(0.5 * pitch), int(width / 6)
+    gap_max, reach = int(0.5 * pitch), int(0.35 * width)
     # a thin rule, faint on dark paper or drawn aslant, is found by following it down the band
     for lo, hi in ((max(0, a - reach - 2), a + 1), (b, min(len(ink), b + reach + 2))):
         if hi > lo:
@@ -203,11 +205,16 @@ def _to_the_ink(gray, dets, bx0, bx1, pitch, width, notes):
 
     def push(x, step, limit):
         last, quiet, rule = x, 0, None
-        while 0 < x + step < len(ink) and abs(x + step - limit) > 0 and abs(x - limit) < reach:
+        while 0 < x + step < len(ink) and abs(x - limit) < reach:
             x += step
             if is_rule[x]:
-                rule = x
-                break
+                # A scribe sometimes writes through the ruled frame: the rule is a boundary only
+                # when the writing stops short of it, with a blank gap between. Writing that runs
+                # into the rule (ink right beside it) carries on past it.
+                ahead = range(x + 1, min(len(ink), x + 1 + gap_max)) if step > 0 else range(max(0, x - gap_max), x)
+                if not any(sm[t] >= 0.2 * ref for t in ahead):
+                    rule = x
+                    break
             if sm[x] >= 0.2 * ref:
                 last, quiet = x, 0
             else:
@@ -662,6 +669,45 @@ def fill_edge_rows(rows, block, pitch, gray):
 ABOVE, BELOW = _P["rows"]["above"], _P["rows"]["below"]     # band around the baseline, as fractions of the line pitch
 
 
+def _smooth_base(pts, x0, x1, pitch):
+    """A row's baseline as a smooth line across the block. The pieces' own baselines meet at
+    jumps (a piece traced through the descenders beside one traced along the bodies), and a
+    written line itself sags and rises by a third of a pitch over a few hundred pixels: built
+    point for point, the baseline zigzags and the band cuts the glyphs at every join. Smoothed
+    with a tent of two pitches' radius the joins become ramps the writing itself makes, while a
+    genuine sag, spread over many pitches, is kept. Beyond the end pieces the line is continued
+    at the slope of their last stretch (clamped), not held level."""
+    xs = np.array([p[0] for p in pts], dtype=float)
+    ys = np.array([p[1] for p in pts], dtype=float)
+
+    def end_slope(sel):
+        if sel.sum() < 2 or xs[sel].max() - xs[sel].min() < 20:
+            return 0.0
+        a = np.vstack([xs[sel], np.ones(int(sel.sum()))]).T
+        return float(np.clip(np.linalg.lstsq(a, ys[sel], rcond=None)[0][0], -0.05, 0.05))
+
+    win = max(150.0, 4.0 * pitch)
+    sl, sr = end_slope(xs <= xs[0] + win), end_slope(xs >= xs[-1] - win)
+    ex, ey = [xs], [ys]
+    if x0 < xs[0] - 1e-6:
+        ex.append(np.array([x0])); ey.append(np.array([ys[0] + sl * (x0 - xs[0])]))
+    if x1 > xs[-1] + 1e-6:
+        ex.append(np.array([x1])); ey.append(np.array([ys[-1] + sr * (x1 - xs[-1])]))
+    ex, ey = np.concatenate(ex), np.concatenate(ey)
+    order = np.argsort(ex)
+    step = max(2.0, pitch / 10.0)
+    gx = np.arange(x0, x1 + 0.5 * step, step)
+    gy = np.interp(gx, ex[order], ey[order])
+    r = max(1, int(round(2.0 * pitch / step)))
+    kern = 1.0 - np.abs(np.arange(-r, r + 1)) / float(r + 1)
+    gy = np.convolve(np.pad(gy, r, mode="edge"), kern / kern.sum(), mode="valid")[:len(gx)]
+    keep = max(1, int(round(max(8.0, pitch / 5.0) / step)))
+    idx = list(range(0, len(gx), keep))
+    if idx[-1] != len(gx) - 1:
+        idx.append(len(gx) - 1)
+    return [(float(gx[i]), float(gy[i])) for i in idx]
+
+
 def _merge(row, block, pitch):
     """One baseline and one outline for a row made of 1+ detections.
 
@@ -677,10 +723,13 @@ def _merge(row, block, pitch):
     pts = sorted({(min(max(x, x0), x1), y) for d in row for x, y in map(tuple, d["line"]["baseline"])})
     xs = sorted({x for x, _ in pts})
     base = [(x, statistics.mean(y for px, y in pts if px == x)) for x in xs]     # one height per x
-    if base[0][0] > x0:
-        base.insert(0, (x0, base[0][1]))
-    if base[-1][0] < x1:
-        base.append((x1, base[-1][1]))
+    if pitch and len(base) >= 2 and base[-1][0] - base[0][0] > pitch:
+        base = _smooth_base(base, x0, x1, pitch)
+    else:
+        if base[0][0] > x0:
+            base.insert(0, (x0, base[0][1]))
+        if base[-1][0] < x1:
+            base.append((x1, base[-1][1]))
     poly = [(x, y - ABOVE * pitch) for x, y in base] + [(x, y + BELOW * pitch) for x, y in reversed(base)]
     return [(int(x), int(y)) for x, y in base], [(int(x), max(0, int(y))) for x, y in poly]
 
