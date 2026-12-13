@@ -24,6 +24,30 @@ metadata does not: tseg rescales each page to 640 px high internally, and a cont
 test on MB_00002 (native ≈300 DPI vs 2000 vs 1400 px) showed no rescue from higher
 resolution for either segmenter. Do not rebuild images at native resolution unless asked.
 
+### The row finder squares the page first (important)
+
+The old row finder grouped pieces by their absolute baseline height with a tolerance
+under half the line pitch. On a photographed leaf a degree or two off square, a line
+drifts 40–70 px from one margin to the other — more than a whole pitch — so one line's
+pieces fell into different rows and the page read as 1–8 rows instead of 11–16. This is
+why Kraken looked catastrophic on MB_00002/MB_00005 and why tseg's own rows were also
+undercounted on MB_00005.
+
+`find_rows` now (a) estimates the page skew, from the weighted median of the pieces' own
+baseline slopes or, failing that, from a shear-variance search on the page image; (b)
+squares every piece (`y' = y - slope*(x - xc)`); (c) groups pieces within half a
+writing height on `y'`, so no assumed pitch is needed and a varying pitch still works;
+(d) joins rows that land under 0.6 pitch apart and overlap in x; (e) reads the pitch
+back from the row spacing (ignoring gaps of two pitches); (f) fills a genuinely missed
+line between neighbours only if there is room (≥0.55 pitch each side) and ink there.
+Blocks (`msocr/blocks.py`) use the same squaring per column.
+
+Result on the Pollock corpus: the five corrected MB_00002 pages give exactly their
+15/16/14/16/15 rows, and MB_00005 went from 788 lines to 958 with mean confidence
+86→93. Treat a page whose pieces are too tall (tseg merged two manuscript lines into
+one piece) as still bad: the row finder cannot split a merged band. Example:
+`MB_00005 000005_00026_1` (second smaller-hand column → 20 rows).
+
 ## 0. Inspect the input before touching anything
 
 - PDF facts: `pypdf` page count, `/Rotate`, embedded image sizes, page boxes.

@@ -34,7 +34,7 @@ import statistics
 
 import numpy as np
 
-from .align import _info, _ink, _merge, fill_edge_rows, find_rows, image_pitch, uneven
+from .align import _info, _ink, _merge, _skew_slope, fill_edge_rows, find_rows, image_pitch, uneven
 from .config import DATA, MANUSCRIPTS, SEG, ms_dir
 
 BOXES = ("main", "top", "right", "left", "bottom")                       # Manuscribe's names and commentary order
@@ -186,10 +186,16 @@ def _centre(cols, width):
 
 
 def _rows(pieces, cw):
-    """Pieces grouped by height into rows, top to bottom; rows of specks (under a tenth of the column) dropped."""
+    """Pieces grouped by height into rows, top to bottom; rows of specks (under a tenth of the column) dropped.
+    The pieces are squared by the column's skew first, so a page a degree or two off square does not split one
+    line into several rows (they drift more than a line pitch across a page)."""
+    slope = _skew_slope(pieces, cw, None)
+    xref = statistics.median((d["x0"] + d["x1"]) / 2 for d in pieces)
+    key = lambda d: d["y"] - slope * ((d["x0"] + d["x1"]) / 2 - xref)
+    pieces = sorted(pieces, key=key)
     rows, cur = [], [pieces[0]]
     for d in pieces[1:]:
-        if d["y"] - cur[-1]["y"] < 0.45 * max(d["h"], cur[-1]["h"]):
+        if key(d) - key(cur[-1]) < 0.45 * max(d["h"], cur[-1]["h"]):
             cur.append(d)
         else:
             rows.append(cur)

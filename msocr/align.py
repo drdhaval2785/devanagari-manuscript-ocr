@@ -354,13 +354,118 @@ def _fits_better(long_, p_new, p_old):
     return misfit(p_new) < 0.5 * misfit(p_old)
 
 
+def _piece_height(d):
+    ys = [p[1] for p in d["line"]["boundary"]]
+    return max(ys) - min(ys)
+
+
+def _image_slope(gray, lo=-0.12, hi=0.12, n=61):
+    """The skew (dy/dx) that makes the page's writing most horizontal: the columns of the ink are
+    sheared by each candidate and the rows summed; the true skew lines the writing up, so the
+    profile's variance is greatest there."""
+    h, w = gray.shape
+    f = max(1, w // 400)                          # a coarse page is enough to see the skew
+    g = np.asarray(Image.fromarray(gray).resize((max(1, w // f), max(1, h // f)), Image.BILINEAR), dtype=np.float32)
+    p5, p50 = np.percentile(g, [5, 50])
+    ink = (g < (p5 + p50) / 2).astype(np.float32)
+    hh, ww = ink.shape
+    if hh < 8 or ww < 8:
+        return 0.0
+    xc = (ww - 1) / 2.0
+    ys, xs = np.indices(ink.shape)
+    pad = int(0.13 * ww) + 2
+    best, slope = -1.0, 0.0
+    for s in np.linspace(lo, hi, n):
+        shift = np.round(s * (xs - xc)).astype(int)
+        idx = (ys - shift + pad).ravel()
+        prof = np.bincount(idx, weights=ink.ravel(), minlength=hh + 2 * pad)
+        v = float(prof.var())
+        if v > best:
+            best, slope = v, float(s)
+    return slope
+
+
+def _skew_slope(dets, width, gray):
+    """The page's skew, as a slope: the weighted median of the pieces' own baselines when there are
+    enough of them, else what the page's ink says. A photographed leaf is often a degree or two
+    off square, which over 2,000 px moves the writing 40-70 px from one margin to the other —
+    more than a line pitch, so pieces of one line cannot be grouped by absolute height until the
+    page is squared."""
+    slopes = []
+    for d in dets:
+        b = d["line"]["baseline"]
+        if len(b) < 2:
+            continue
+        dx = b[-1][0] - b[0][0]
+        if dx >= 30:
+            slopes.append((max(-0.2, min(0.2, (b[-1][1] - b[0][1]) / dx)), d["x1"] - d["x0"]))
+    if len(slopes) >= 8:
+        slopes.sort(key=lambda t: t[0])
+        half, acc = sum(w for _, w in slopes) / 2.0, 0.0
+        for s, w in slopes:
+            acc += w
+            if acc >= half:
+                return s
+    if gray is not None:
+        return _image_slope(gray)
+    return statistics.median(s for s, _ in slopes) if slopes else 0.0
+
+
+def _group_rows(dets, width, slope, min_cover):
+    """The pieces grouped into text rows. After the page is squared by `slope` (each piece by its
+    own baseline's slope where it is long enough, so a leaf that curves or is unevenly tilted is
+    still squared), pieces whose baselines sit within half the height of the writing of each other
+    are one row — no assumed pitch, so lines whose spacing varies (or a page whose pitch is a
+    mixture of one and two) still group correctly, and a segmenter that cut the lines into words
+    is no obstacle. Rows of specks/stamps (less than `min_cover` of writing) are dropped."""
+    xref = (width - 1) / 2.0
+    items = []
+    for d in dets:
+        if d["x1"] - d["x0"] < 0.01 * width:
+            continue
+        b = d["line"]["baseline"]
+        xs = [p[0] for p in b]
+        s = slope
+        if len(b) >= 2:
+            dx = b[-1][0] - b[0][0]
+            if abs(dx) >= 40:
+                s = 0.5 * max(-0.2, min(0.2, (b[-1][1] - b[0][1]) / dx)) + 0.5 * slope
+        items.append((d["y"] - s * (statistics.mean(xs) - xref), d, max(4.0, _piece_height(d))))
+    if not items:
+        return []
+    items.sort(key=lambda t: t[0])
+    hmed = statistics.median(t[2] for t in items)
+    groups = []
+    for y, d, h in items:
+        if groups and y - groups[-1]["y"] < 0.5 * hmed:
+            groups[-1]["items"].append((y, d))
+            groups[-1]["y"] = statistics.mean(t[0] for t in groups[-1]["items"])
+        else:
+            groups.append({"y": y, "items": [(y, d)]})
+    rows = []
+    for g in groups:
+        ds = [d for _, d in sorted(g["items"], key=lambda t: t[1]["x0"])]
+        cover = sum(d["x1"] - d["x0"] for d in ds)
+        span = max(d["x1"] for d in ds) - min(d["x0"] for d in ds)
+        if cover < min_cover or span < min_cover:      # a stamp, a number, a speck: not a text line
+            continue
+        rows.append(ds)
+    return rows
+
+
 def find_rows(seg, width, gray=None, pitch_hint=None):
     """Return (rows, block, pitch, note). Each row is a list of detections, left to right; rows
     run top to bottom. `gray`, the page as a 2-D array of grey levels, lets the page itself
-    be consulted when Kraken's lines are unreliable: for the line pitch when Kraken has broken
-    the lines into words (image_pitch), for the text block when no detection spans half the
-    page, and to check that a row filled in between two neighbours really holds writing.
-    `pitch_hint`, a pitch already known (a block's own spacing), is used instead of either.
+    be consulted when the segmenter's lines are unreliable: for the skew of the leaf, for the
+    text block when no detection spans half the page, and to check that a row filled in between
+    two neighbours really holds writing. `pitch_hint`, a pitch already known (a block's own
+    spacing), is used instead of the one read from the rows.
+
+    Pieces are squared by the page's skew and grouped by their baselines' height, not by an
+    assumed pitch and not from long detections alone: Kraken breaks the writing into word-sized
+    pieces, and on a leaf a degree or two off square those drift more than a line pitch across
+    the page. Grouping every piece after squaring recovers the lines whether the segmenter found
+    long lines, words, or a mixture.
 
     Puṣpikā: many leaves keep a blank hole in the middle for the binding string (a diamond, a
     circle or a band), and the lines that pass it are cut in two with no letter lost. When the
@@ -370,9 +475,11 @@ def find_rows(seg, width, gray=None, pitch_hint=None):
     dets = [_info(l) for l in seg["lines"] if len(l["boundary"]) >= 3]
     long_ = sorted((d for d in dets if d["x1"] - d["x0"] > 0.5 * width), key=lambda d: d["y"])
     notes = []
+    slope = _skew_slope(dets, width, gray)
+    if abs(slope) >= 0.004:
+        notes.append(f"page squared of {100 * slope:+.1f}% skew before the rows were grouped")
     pitch = None
     if len(long_) >= 2:
-        pitch = statistics.median(b["y"] - a["y"] for a, b in zip(long_, long_[1:]))
         bx0 = statistics.median(d["x0"] for d in long_)
         bx1 = statistics.median(d["x1"] for d in long_)
     else:
@@ -383,65 +490,54 @@ def find_rows(seg, width, gray=None, pitch_hint=None):
         notes.append(f"block from the pieces Kraken found ({len(long_)} long line{'s' if len(long_) != 1 else ''})")
         if bx1 - bx0 < 0.25 * width:          # a stamp, a number, a smear: no text block is so narrow
             notes.append(f"text block only {100 * (bx1 - bx0) / width:.0f}% of the page wide: the text may have been missed")
+    rows = _group_rows(dets, width, slope, 0.06 * (bx1 - bx0))
+    ys = [statistics.mean(d["y"] for d in r) for r in rows]
+    gaps = [b - a for a, b in zip(ys, ys[1:]) if b - a > 0]
     if pitch_hint:
         pitch = pitch_hint
-    elif gray is not None:
-        pimg = image_pitch(gray, (bx0, bx1))
-        if pimg and (pitch is None or abs(pitch - pimg) > 0.3 * pimg):
-            notes.append(f"pitch {pimg}px from the page's ink" + (f", not {pitch:.0f}px from Kraken's long lines" if pitch else ""))
-            pitch = pimg
-        elif pimg and pitch and abs(pitch - pimg) > 0.1 * pimg and _fits_better(long_, pimg, pitch):
-            notes.append(f"pitch {pimg}px from the page's ink, not {pitch:.0f}px from Kraken's long lines (the gaps "
-                         "between them are whole multiples of it)")
-            pitch = pimg
+    elif len(gaps) >= 2:
+        pitch = statistics.median(gaps)
+        near = [g for g in gaps if g <= 1.6 * pitch]          # a line missed: a gap of two pitches
+        if near:
+            pitch = statistics.median(near)
+    else:
+        pimg = image_pitch(gray, (bx0, bx1)) if gray is not None else None
+        pitch = pimg or _pitch_from_pieces(dets, width)
+        if pitch:
+            notes.append(f"pitch {pitch:.0f}px from the page (too few rows to read it from their spacing)")
     if not pitch:
         pitch = _pitch_from_pieces(dets, width)
-        if pitch:
-            notes.append(f"pitch {pitch:.0f}px from the heights of Kraken's pieces (too few lines for the page's ink to show it)")
     if not pitch:
         return [], None, 0, "fewer than 2 long lines detected"
+    # pieces of one line that the segmenter split (a vowel sign, a word set slightly low) are one
+    # row: rows closer than six tenths of a pitch that overlap in x are joined
+    joined = []
+    for r in rows:
+        if joined:
+            a = joined[-1]
+            ya, yb = statistics.mean(d["y"] for d in a), statistics.mean(d["y"] for d in r)
+            ox = min(max(d["x1"] for d in a), max(d["x1"] for d in r)) - max(min(d["x0"] for d in a), min(d["x0"] for d in r))
+            if abs(yb - ya) < 0.6 * pitch and ox > 0:
+                joined[-1] = sorted(a + r, key=lambda d: d["x0"])
+                continue
+        joined.append(r)
+    rows = joined
     bx0, bx1 = _across_puspika(dets, width, pitch, bx0, bx1, notes)
-
-    rows = []
-    for d in long_:                       # two long detections at the same height = same row
-        if rows and d["y"] - rows[-1][0]["y"] < 0.4 * pitch:
-            rows[-1].append(d)
-        else:
-            rows.append([d])
-
-    def overlaps(row, d):
-        return any(min(d["x1"], r["x1"]) - max(d["x0"], r["x0"]) > 0.3 * (d["x1"] - d["x0"]) for r in row)
-
-    used = {id(d) for row in rows for d in row}
-    rest = [d for d in dets if id(d) not in used
-            and bx0 < (d["x0"] + d["x1"]) / 2 < bx1
-            and d["x1"] - d["x0"] > 0.03 * width]
-    orphans = []
-    for d in rest:                        # fragments that continue an existing row
-        row = min(rows, key=lambda r: abs(r[0]["y"] - d["y"])) if rows else None
-        if row and abs(row[0]["y"] - d["y"]) < 0.25 * pitch and not overlaps(row, d):
-            row.append(d)
-        else:
-            orphans.append(d)
-    # a row broken into pieces that are each under half the width
-    orphans.sort(key=lambda d: d["y"])
-    groups = []
-    for d in orphans:
-        if groups and abs(d["y"] - statistics.mean(g["y"] for g in groups[-1])) < 0.3 * pitch:
-            groups[-1].append(d)
-        else:
-            groups.append([d])
-    for g in groups:
-        covered = sum(d["x1"] - d["x0"] for d in g)
-        gy = statistics.mean(d["y"] for d in g)
-        far = all(abs(gy - statistics.mean(d["y"] for d in r)) > 0.6 * pitch for r in rows)
-        if covered > 0.5 * (bx1 - bx0) and far:
-            rows.append(g)
+    # a row whose writing lies outside the text block is a marginal note, not a line of the text
+    min_cover = 0.10 * (bx1 - bx0)
+    kept = []
+    for r in rows:
+        if not (bx0 <= statistics.mean((d["x0"] + d["x1"]) / 2 for d in r) <= bx1):
+            continue
+        if sum(d["x1"] - d["x0"] for d in r) < min_cover:
+            continue
+        kept.append(r)
+    rows = kept
+    if not rows:
+        return [], None, 0, "; ".join(notes + ["no row covers half the text block"])
     rows.sort(key=lambda r: statistics.mean(d["y"] for d in r))
     for r in rows:
         r.sort(key=lambda d: d["x0"])
-    if not rows:
-        return [], None, 0, "; ".join(notes + ["no row covers half the text block"])
     rows, above, below = _small_hand_edges(rows, gray, bx0, bx1, pitch)
     for n, where in ((above, "above"), (below, "below")):
         if n:
@@ -471,6 +567,13 @@ def find_rows(seg, width, gray=None, pitch_hint=None):
                 for j in range(1, k):
                     t = j / k
                     yl, yr = al + t * (bl - al), ar + t * (br - ar)
+                    y = (ya + yb) / 2                 # midway between the neighbours' mean heights
+                    dy = y - (yl + yr) / 2            # the interpolated baseline keeps its slope, centred on y
+                    yl, yr = yl + dy, yr + dy
+                    if y - ya < 0.55 * pitch or yb - y < 0.55 * pitch:
+                        # no room for a line between the neighbours (the pitch was misread, or they
+                        # are one line the segmenter cut in two): filling would invent a row
+                        continue
                     if typical is not None:
                         ink = _ink(gray, block, (yl + yr) / 2, pitch) / max(typical, 1e-6)
                         if ink < 0.25:            # blank parchment: a paragraph break, not a missed line
@@ -480,7 +583,7 @@ def find_rows(seg, width, gray=None, pitch_hint=None):
                         if ink < 0.5:             # some ink, too little for a full line: left for the eye
                             doubtful.append(len(out))
                             continue
-                    out.append([{"x0": bx0, "x1": bx1, "y": (yl + yr) / 2, "filled": True,
+                    out.append([{"x0": bx0, "x1": bx1, "y": y, "filled": True,
                                  "line": {"baseline": [[bx0, yl], [bx1, yr]]}}])
                     filled.append(len(out))
         out.append(row)
