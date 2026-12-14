@@ -57,6 +57,19 @@ Two later refinements, both in `msocr/align.py`:
   a third of a pitch over a few hundred pixels is kept, but the joins become the ramps the
   writing itself makes (MB_00001 `000001_00018_1` row 7 is the type specimen).
 
+- **Columns are parted at the rules, reliably** (`msocr/blocks.py`). `separators` also follows
+  each rule as a ridge darker than the paper on both sides (`align._rule_score`), which finds
+  red rules the grey-level tests miss — guarded by the pieces shunning the rule's column
+  (coverage there ≤0.85× the writing either side; mid-text stem alignments sit at ~1.0) and by
+  writing on both sides. And `_columns` now takes its coverage runs *between* the cuts, never
+  across one: closing short gaps used to bridge a cut a few pixels wide and put the columns
+  back together. Layout is not a segmenter option — it comes from `data/layouts.csv`:
+  `predict`/`rowcheck` pass `EXPECTED[layout]` into `page_blocks`, and tseg is layout-blind.
+  On LDII_11636 (pañcapāṭha, tseg): both side blocks found on 49/50 pages (was 9, with 25
+  pages having neither), rowcheck usual count 3→15, evenly spaced 28→42/50; re-read 2,324→
+  4,397 lines at conf 83.7→88.9. LDII_82328 (seg_torch) improved too (5→8 pages within one
+  row of usual); LDII_3746 (tripāṭha) unchanged.
+
 Result on the Pollock corpus: the five corrected MB_00002 pages give exactly their
 15/16/14/16/15 rows; MB_00001 went from 516 to 590 read lines (conf 91.7→92.3) and
 MB_00005 from 788 to 958 (conf 86→93); MB_00002 241→251 (92.1→92.4 after the block-edge

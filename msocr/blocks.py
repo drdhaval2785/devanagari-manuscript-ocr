@@ -34,7 +34,7 @@ import statistics
 
 import numpy as np
 
-from .align import _info, _ink, _merge, _skew_slope, fill_edge_rows, find_rows, image_pitch, uneven
+from .align import _info, _ink, _merge, _rule_score, _skew_slope, fill_edge_rows, find_rows, image_pitch, uneven
 from .config import DATA, MANUSCRIPTS, SEG, ms_dir
 
 BOXES = ("main", "top", "right", "left", "bottom")                       # Manuscribe's names and commentary order
@@ -85,9 +85,11 @@ def _pieces(seg):
 
 
 def separators(gray, width, cov):
-    """x positions that part the columns, from the image and from where Kraken's pieces are:
+    """x positions that part the columns, from the image and from where the segmenter's pieces are:
       - a rule drawn down the page (a thin red or black line: ink down most of the page's middle
-        height, few pieces on it),
+        height, few pieces on it; or a ridge darker than the paper on both sides of it, followed
+        down the band — _rule_score — which still finds a red rule the grey-level tests miss, and
+        whose column the pieces shun even when they touch it),
       - a corridor no piece covers, between pieces on both sides,
       - a blank vertical strip of the ink profile with writing on both sides."""
     h = gray.shape[0]
@@ -100,6 +102,28 @@ def separators(gray, width, cov):
     for x0, x1 in _runs(rule > 0.45, 2):
         if x1 - x0 <= 10 and cov[x0:x1 + 1].mean() <= 1.5:
             seps.add((x0 + x1) // 2)
+    if cov[:width].max() > 0:
+        # a drawn rule parts the columns even where the segmenter's pieces run up to it: at the
+        # rule's own column few pieces lie, against the many covering the writing on either side
+        # (ratio ~0.2 at a rule, ~1.0 at a chance alignment of letter stems in mid-text)
+        ref = float(np.percentile(cov[:width], 90)) or 1.0
+        sc = _rule_score(area, 0, width)
+        runs = [(x0, x1) for x0, x1 in _runs(sc >= 0.75, 2) if x1 - x0 <= 16]
+        clusters = []
+        for r in runs:
+            if clusters and (r[0] + r[1]) // 2 - clusters[-1][-1][1] <= 30:
+                clusters[-1].append(r)
+            else:
+                clusters.append([r])
+        for cl in clusters:
+            x = int(max((p for r in cl for p in range(r[0], r[1] + 1)), key=lambda p: sc[p]))
+            if not (0.04 * width < x < 0.96 * width):
+                continue
+            near = float(np.concatenate([cov[max(0, x - 80):max(1, x - 10)], cov[x + 11:x + 81]]).mean())
+            both = cov[max(0, x - 90):max(1, x - 10)].mean() > 0.15 * ref and cov[x + 11:x + 91].mean() > 0.15 * ref
+            dip = min(float(cov[max(0, p - 2):p + 3].mean()) for r in cl for p in (r[0], (r[0] + r[1]) // 2, r[1]))
+            if both and near > 0 and dip <= 0.85 * near:
+                seps.add(x)
     inked = frac >= 0.15 * max(peak, 1e-6)
     for x0, x1 in _runs(cov[:width] == 0, 1):
         if x1 - x0 >= 6 and 0.03 * width < x0 and x1 < 0.97 * width and cov[max(0, x0 - 60):x0].any() and cov[x1:x1 + 60].any():
@@ -152,9 +176,15 @@ def _columns(pieces, width, gray=None):
     for d in pieces:
         if d["x1"] - d["x0"] > 0.01 * width:
             cov[int(max(0, d["x0"])):int(min(width, d["x1"])) + 1] += 1
-    for x in cuts:
-        cov[max(0, x - 4):x + 5] = 0
-    runs = [r for r in _runs(cov > 0, 0.008 * width) if r[1] - r[0] > 0.03 * width]
+    # the runs are taken between the cuts, never across one: closing short gaps in the coverage
+    # (as _runs does) would bridge a cut a few pixels wide and put the columns back together
+    bounds = [0] + sorted(set(cuts)) + [width + 1]
+    runs = []
+    for lo, hi in zip(bounds, bounds[1:]):
+        if hi - lo < 2:
+            continue
+        runs += [(lo + a, lo + b) for a, b in _runs(cov[lo:hi] > 0, 0.008 * width)]
+    runs = [r for r in runs if r[1] - r[0] > 0.03 * width]
     cols = []
     for x0, x1 in runs:
         inside = []
