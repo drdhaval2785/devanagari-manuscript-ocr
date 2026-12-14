@@ -66,9 +66,37 @@ Two later refinements, both in `msocr/align.py`:
   back together. Layout is not a segmenter option — it comes from `data/layouts.csv`:
   `predict`/`rowcheck` pass `EXPECTED[layout]` into `page_blocks`, and tseg is layout-blind.
   On LDII_11636 (pañcapāṭha, tseg): both side blocks found on 49/50 pages (was 9, with 25
-  pages having neither), rowcheck usual count 3→15, evenly spaced 28→42/50; re-read 2,324→
-  4,397 lines at conf 83.7→88.9. LDII_82328 (seg_torch) improved too (5→8 pages within one
-  row of usual); LDII_3746 (tripāṭha) unchanged.
+  pages having neither).
+
+- **Block edges (top / main / bottom) follow the hand, the gap and the rule**
+  (`msocr/blocks.py`). On a tripāṭha / pañcapāṭha centre column the blank-space partition
+  (`_seam_bands`) and the hand partition (`_hand_bands`) are refined by `_refine_bands`
+  rather than replaced: a cut is kept when it already sits on an edge, moved (within ±3
+  rows) to a stronger one, and a missing top or bottom block is added from a hand or gap
+  step. Edge evidence (from the measurements on LDII_11636/17964) is
+  `3·log(hand step) + log(gap / the commentary side's own pitch)`, with gates
+  hand step ≥ 1.12 and gap ratio ≥ 1.25 and accept score ≥ 0.85; the gap used is the
+  page's raw gap (`_normalised` halves a genuine 2-pitch commentary block gap); the hand
+  step is the smaller of the immediate row ratio and the 2-vs-2 row ratio; "holds" keeps a
+  cut where the hand steps ≥1.08 and the gap is ≥0.95 pitch even when neither alone passes
+  (a smaller top hand can follow the commentary at its ordinary spacing; moving it down
+  would swallow the main text's first lines — LDII_17964 017964_00033_2). A horizontal rule
+  drawn between the rows (`_level_rules`) is a cut of its own; it fires only where a line
+  runs across the column between rows, not on the śirorekhā (1/50 pages on LDII_11636,
+  the cover).
+- **A filled row needs room** (`align.find_rows(room=…)`): a commentary paragraph gap is
+  about 1.5 pitches but the next line's headline makes it look inked, so blocks pass
+  `room=0.95` (a line must have ~a pitch each side; gaps under 1.9 pitches are noted as
+  `blank_after` = paragraph break instead of being filled). A gap of more than `most`
+  pitches is likewise a paragraph, not a run of missed lines. Rows are now interpolated at
+  `t = j/k` (was: every filled row at the midpoint, which duplicated a row whenever two or
+  more were bridged). Running text pages keep the default `room=0.55`, so MB_00001/2/5 row
+  counts are unchanged. LDII_11636 after the block-edge + column fixes (tseg): all five
+  blocks on all 50 text pages (main 15 usual, was 3), 39 pages within one row of it, evenly
+  spaced 28→48/50 (the 2 left hold a genuine 42 px paragraph gap in the main text), re-read
+  4,386 lines at conf 89.2 (was 4,397 at 88.9 from the partly broken blocks, 2,324 at 83.7
+  before the column fix); LDII_82328 9/9 evenly spaced (was 7), LDII_3746 5/5 and
+  LDII_17964 top 3 / main 14 unchanged.
 
 Result on the Pollock corpus: the five corrected MB_00002 pages give exactly their
 15/16/14/16/15 rows; MB_00001 went from 516 to 590 read lines (conf 91.7→92.3) and

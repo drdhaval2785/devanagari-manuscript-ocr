@@ -30,6 +30,7 @@ Pieces outside every block (marginal notes, specks) are left out.
 import csv
 import functools
 import json
+import math
 import statistics
 
 import numpy as np
@@ -583,6 +584,213 @@ def _hand_bands(pieces, gray, x0, x1):
     return named
 
 
+def _pitch_side(norm, lo, hi, usual):
+    """The line pitch of one side of a cut: the median of that side's row gaps, so that one
+    paragraph gap in it does not move the pitch; the page's usual gap when it has none."""
+    xs = [g for g in norm[lo:hi] if g and g > 0]
+    return statistics.median(xs) if xs else usual
+
+
+def _step(rows, i, kind):
+    """The step in the hand across the gap after row i, the smaller of the step between the two
+    rows that meet there and the step between the two rows on each side of them: one line's height
+    wanders by a pixel or two, but a block edge changes the hand and keeps it changed."""
+    n = len(rows)
+    if kind == "top":
+        meet = rows[i + 1]["h"] / max(1e-6, rows[i]["h"])
+        above = [r["h"] for r in rows[max(0, i - 1):i + 1]]
+        below = [r["h"] for r in rows[i + 1:i + 3]]
+        wide = statistics.median(below) / max(1e-6, statistics.median(above))
+    else:
+        meet = rows[i]["h"] / max(1e-6, rows[i + 1]["h"])
+        above = [r["h"] for r in rows[max(0, i - 1):i + 1]]
+        below = [r["h"] for r in rows[i + 1:i + 3]]
+        wide = statistics.median(above) / max(1e-6, statistics.median(below))
+    return min(meet, wide)
+
+
+def _edge_cut(rows, norm, gaps, i, kind):
+    """How strongly the gap after row i is the edge of the main text:
+    3 log(step in the hand) + log(gap / the commentary's own pitch).
+
+    The blank space between two blocks is wider than the smaller writing's own line spacing, and
+    the hand steps across it: into the larger hand at the top edge, into the smaller at the bottom.
+    A paragraph gap inside the commentary can be wider still, but the hand does not step across it
+    (the line below it is still commentary-sized), so the hand weighs three times the gap. The gap
+    is the page's own, not the gap with a missed line halved: a block edge is wider than the
+    commentary's pitch even when it is two of the main text's pitches.
+    -> the score, or None when either piece of evidence is too weak."""
+    n = len(rows)
+    if n < 3 or not 0 <= i < n - 1:
+        return None
+    usual = statistics.median([g for g in norm if g]) if any(norm) else 0
+    if not usual:
+        return None
+    step = _step(rows, i, kind)
+    if kind == "top":
+        pitch = _pitch_side(norm, 0, i, usual)          # the commentary above, its own spacing
+    else:
+        pitch = _pitch_side(norm, i + 1, n, usual)      # the commentary below, its own spacing
+    gap = gaps[i] / pitch
+    if step < 1.12 or gap < 1.25:
+        return None
+    return 3 * math.log(step) + math.log(gap)
+
+
+def _holds(rows, norm, gaps, i, kind):
+    """The cut already sits where the hand changes and the gap is no narrower than the commentary's
+    own pitch, though neither is strong enough on its own to call it an edge. A block in a smaller
+    hand can follow the commentary at its ordinary spacing (there is no wider blank to see), so such
+    a cut is left where it is rather than moved to a later, more strongly scored gap that would
+    swallow the main text's first lines."""
+    n = len(rows)
+    if n < 3 or not 0 <= i < n - 1:
+        return False
+    usual = statistics.median([g for g in norm if g]) if any(norm) else 0
+    if not usual:
+        return False
+    pitch = _pitch_side(norm, 0, i, usual) if kind == "top" else _pitch_side(norm, i + 1, n, usual)
+    return _step(rows, i, kind) >= 1.08 and gaps[i] >= 0.95 * pitch
+
+
+def _longest_run(mask):
+    """The longest stretch of True in a boolean array."""
+    if not mask.any():
+        return 0
+    d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
+    return int((np.where(d == -1)[0] - np.where(d == 1)[0]).max()) if (d == 1).any() else 0
+
+
+def _level_rules(gray, x0, x1, rows):
+    """The gaps between the rows where a line is drawn right across the column: a horizontal rule
+    parting the blocks. Only the white between two rows' outlines is looked at, so the shirorekhā
+    of a written line (a long stroke, but inside its own row) is not taken for a rule. -> [gap index]"""
+    a, b = int(x0) + 8, int(x1) - 8
+    if b - a < 40 or len(rows) < 2:
+        return []
+    col = gray[:, a:b].astype(np.float32)
+    p5, p50 = np.percentile(col, [5, 50])
+    dark = col < p50 - 0.3 * (p50 - p5)
+    frac = dark.mean(axis=1)
+    out = []
+    for i in range(len(rows) - 1):
+        lo, hi = int(rows[i]["y1"]) + 1, int(rows[i + 1]["y0"])
+        for y in range(max(0, lo), min(len(frac), max(lo, hi) + 1)):
+            if frac[y] >= 0.55 and _longest_run(dark[y]) >= 0.6 * (b - a):
+                out.append(i)
+                break
+    return out
+
+
+def _refine_bands(named, pieces, gray, x0, x1, rules=None):
+    """A partition found along the blank space, with its cuts put where the hand changes and any
+    block the blank space alone did not part added: the commentary often stops a line short of the
+    main text, so a paragraph gap inside it looks wider than the gap between the blocks, while the
+    hand steps clearly at the last commentary line. A rule drawn between the rows parts the blocks
+    on its own. -> (named, note); names are set by position: the top block, the main text between
+    the cuts, the bottom block."""
+    rows = _line_rows(pieces, x1 - x0)
+    n = len(rows)
+    if n < 5:
+        return named, ""
+    norm = _normalised([b["y"] - a["y"] for a, b in zip(rows, rows[1:])])
+    gaps = [b["y"] - a["y"] for a, b in zip(rows, rows[1:])]
+    order = [k for k in ("top", "main", "bottom") if k in named]
+    if not order:
+        return named, ""
+    pitch = statistics.median([g for g in norm if g]) if any(norm) else 0
+    if not pitch:
+        return named, ""
+    near = lambda y: min(range(n), key=lambda j: abs(rows[j]["y"] - y))
+    edges = [near(named[a]["rows"][-1]["y"]) for a in order[:-1]]
+    kinds = ["top" if a == "top" else "bottom" for a in order[:-1]]
+    if len(set(edges)) != len(edges) or any(not 0 <= e < n - 1 for e in edges):
+        return named, ""
+    notes, moved = [], False
+    for j, (e, kind) in enumerate(zip(edges, kinds)):
+        here = _edge_cut(rows, norm, gaps, e, kind)
+        best = None
+        for i in range(max(0, e - 3), min(n - 2, e + 3) + 1):
+            sc = _edge_cut(rows, norm, gaps, i, kind)
+            if sc is not None and (best is None or sc > best[0]):
+                best = (sc, i)
+        # a cut that already reads as a block edge stays; one that does not is moved to the nearest
+        # gap that does, and a clear edge within a few lines wins over a weak one even if it does
+        if here is None and kind == "top":
+            wide = gaps[e] / _pitch_side(norm, 0, e, pitch)
+        elif here is None:
+            wide = gaps[e] / _pitch_side(norm, e + 1, n, pitch)
+        else:
+            wide = 0
+        if here is None and wide >= 2.0:
+            # the cut already sits on a paragraph-wide gap with a tight run of commentary above (or
+            # below) it: the hand step across so short a first line can read as noise, but the gap is
+            # the block edge, and moving down to where the hand clearly steps would swallow real text
+            continue
+        if here is None and _holds(rows, norm, gaps, e, kind):
+            continue        # the cut is already where the hand changes, though no wider than the pitch
+        if best and best[1] != e and (here is None or best[0] >= here + 0.4):
+            edges[j] = best[1]
+            moved = True
+    # a top or bottom block that the blank space alone did not part
+    added_hand = []
+    reach = max(6, int(0.35 * n))
+    if order[0] == "main":
+        best = None
+        for i in range(0, min(n - 2, reach) + 1):
+            sc = _edge_cut(rows, norm, gaps, i, "top")
+            if sc is not None and (best is None or sc > best[0]):
+                best = (sc, i)
+        if best and best[0] >= 0.85:
+            added_hand.append((best[1], "top"))
+    if order[-1] == "main":
+        best = None
+        for i in range(max(0, n - 1 - reach), n - 1):
+            sc = _edge_cut(rows, norm, gaps, i, "bottom")
+            if sc is not None and (best is None or sc > best[0]):
+                best = (sc, i)
+        if best and best[0] >= 0.85:
+            added_hand.append((best[1], "bottom"))
+    added_rule = []
+    for i in rules or []:                       # a rule between the rows is a cut of its own
+        if i < n - 1 and all(abs(i - e) > 1 for e in edges) and \
+                all(abs(i - a) > 1 for a, _ in added_hand + added_rule):
+            kind = "top" if i < n // 2 else "bottom"
+            if (kind == "top" and order[0] == "main") or (kind == "bottom" and order[-1] == "main"):
+                added_rule.append((i, kind))
+    added = added_hand + added_rule
+    if not moved and not added:
+        return named, ""
+    cuts = sorted([(e, k) for e, k in zip(edges, kinds)] + added)
+    if len(cuts) > 2:
+        cuts = cuts[:2]
+    if moved:
+        notes.append("block edges set where the hand changes")
+    if added_hand:
+        notes.append("top and bottom blocks parted by the change of hand")
+    if added_rule:
+        notes.append("a rule drawn between the rows parts the blocks")
+    parts = {}
+    start = 0
+    for i, (e, kind) in enumerate(cuts):
+        if kind == "top":
+            parts["top"] = rows[start:e + 1]
+            start = e + 1
+    parts["main"] = rows[start:cuts[-1][0] + 1] if cuts and cuts[-1][1] == "bottom" else rows[start:]
+    if cuts and cuts[-1][1] == "bottom":
+        parts["bottom"] = rows[cuts[-1][0] + 1:]
+    named = {}
+    for name, part in parts.items():
+        if not part:
+            continue
+        band = _band(part)
+        own = _normalised([b["y"] - a["y"] for a, b in zip(part, part[1:])])
+        band["pitch"] = statistics.median(own) if own else _pitch_of(gray, x0, x1, band)
+        band["hand"] = statistics.median(r["h"] for r in part)
+        named[name] = band
+    return named, "; ".join(notes)
+
+
 def _bands(pieces, gray, x0, x1):
     """The centre column's rows cut into bands.
     Cuts come from: a blank run of the column's ink (hard), a change of line spacing found as a
@@ -826,6 +1034,14 @@ def find_blocks(seg, size, gray, expect=None):
         named = _hand_bands(centre["pieces"], gray, centre["x0"], centre["x1"])
         if named:
             notes.append("main text found by its larger hand")
+    if named:
+        # the blank space alone misses a block when the commentary stops a line short of the main
+        # text, and a rule drawn between the blocks is a cut in its own right: check each cut
+        rules = _level_rules(gray, centre["x0"], centre["x1"],
+                             _line_rows(centre["pieces"], centre["x1"] - centre["x0"]))
+        named, note = _refine_bands(named, centre["pieces"], gray, centre["x0"], centre["x1"], rules)
+        if note:
+            notes.append(note)
     if not named:
         bands = _bands(centre["pieces"], gray, centre["x0"], centre["x1"])
         if not bands:
@@ -872,13 +1088,15 @@ def rows_in_block(block, gray, others=()):
     sub = {"lines": [{"baseline": [[x - x0, y - y0] for x, y in d["line"]["baseline"]],
                       "boundary": [[x - x0, y - y0] for x, y in d["line"]["boundary"]]} for d in block["pieces"]]}
     crop = gray[y0:y1, x0:x1]
-    rows, blk, pitch, note = find_rows(sub, x1 - x0, crop)
+    # room=0.95: in a pañcapāṭha block a paragraph gap of a pitch and a half is ordinary, and the
+    # next line's headline can make it look inked, so a row is only filled where a line really fits
+    rows, blk, pitch, note = find_rows(sub, x1 - x0, crop, room=0.95)
     p_rows = block.get("pitch")
     n_rows = max(1, len(_rows(sorted(block["pieces"], key=lambda d: d["y"]), x1 - x0)))
     # the pitch the row finder read off the ink must fit the rows Kraken found in this small block;
     # a period of the block's edges, or a harmonic, is replaced by the block's own row spacing
     if p_rows and pitch and (pitch > 1.5 * (y1 - y0) / n_rows or pitch < 0.4 * p_rows):
-        rows, blk, pitch, note = find_rows(sub, x1 - x0, crop, pitch_hint=p_rows)
+        rows, blk, pitch, note = find_rows(sub, x1 - x0, crop, pitch_hint=p_rows, room=0.95)
         note += f"; pitch {p_rows:.0f}px from the block's own rows"
     if not rows:
         return {"rows": [], "raw": [], "pitch": pitch, "note": note, "warn": "no rows", "offset": (x0, y0), "block": blk}
@@ -893,17 +1111,27 @@ def rows_in_block(block, gray, others=()):
         if _ink(crop, (d["x0"], d["x1"]), d["y"], pitch) < 0.5 * typical:      # a smear or a stamp, not writing
             continue
         if all(abs(d["y"] - r[0]["y"]) >= 0.6 * pitch for r in rows):
+            near = min(abs(d["y"] - r[0]["y"]) for r in rows)
+            if near > 1.5 * pitch:       # a line of another block (a commentary's last line), not this one's
+                note += f"; short piece at y {int(d['y'] + y0)} left out: {near / pitch:.1f} pitches from the block's rows"
+                continue
             rows.append([d])
             rows.sort(key=lambda r: r[0]["y"])
             note += f"; a short line at y {int(d['y'] + y0)} added as a row"
     # two rows closer than six tenths of a pitch are one line (vowel signs or a split line drawn apart)
-    close = []
+    close, merged = [], set()
     for r in rows:
         if close and r[0]["y"] - close[-1][0]["y"] < 0.6 * pitch and not r[0].get("filled") and not close[-1][0].get("filled"):
             close[-1] = sorted(close[-1] + r, key=lambda d: d["x0"])
+            merged.add(id(close[-1]))
         else:
             close.append(r)
     rows = close
+    # the row finder judged the gaps before the merge; a paragraph gap that only appears once two
+    # halves of a line are joined is no fault of the block's spacing
+    for r, nxt in zip(rows, rows[1:]):
+        if id(r) in merged and nxt[0]["y"] - r[0]["y"] > 1.5 * pitch:
+            r[0]["blank_after"] = True
     if len(rows) >= 3:
         # the edge check needs to see one pitch beyond the block: a taller crop, the rows shifted into it
         ext = int(1.5 * pitch)

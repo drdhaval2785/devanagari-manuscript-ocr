@@ -460,13 +460,17 @@ def _group_rows(dets, width, slope, min_cover):
     return rows
 
 
-def find_rows(seg, width, gray=None, pitch_hint=None):
+def find_rows(seg, width, gray=None, pitch_hint=None, room=0.55):
     """Return (rows, block, pitch, note). Each row is a list of detections, left to right; rows
     run top to bottom. `gray`, the page as a 2-D array of grey levels, lets the page itself
     be consulted when the segmenter's lines are unreliable: for the skew of the leaf, for the
     text block when no detection spans half the page, and to check that a row filled in between
     two neighbours really holds writing. `pitch_hint`, a pitch already known (a block's own
-    spacing), is used instead of the one read from the rows.
+    spacing), is used instead of the one read from the rows. `room`, the share of a pitch a
+    line needs on each side of it before a gap counts as a missed line: a commentary's
+    paragraph gap is about a pitch and a half, but the next line's headline (eight tenths of
+    a pitch above its baseline) can make it look inked, so the blocks of a pañcapāṭha pass a
+    larger `room` than a page of running text.
 
     Pieces are squared by the page's skew and grouped by their baselines' height, not by an
     assumed pitch and not from long detections alone: Kraken breaks the writing into word-sized
@@ -569,17 +573,28 @@ def find_rows(seg, width, gray=None, pitch_hint=None):
         if out:
             ya, yb = statistics.mean(d["y"] for d in out[-1]), statistics.mean(d["y"] for d in row)
             k = round((yb - ya) / pitch)
+            if k > most and gray is not None:
+                # a gap of many pitches inside one block is a paragraph or a heading, not a run of
+                # missed lines: note it so the spacing check does not call it a fault
+                out[-1][0]["blank_after"] = True
+                blank.append(len(out))
             if 2 <= k <= most:
                 (al, ar), (bl, br) = ends(out[-1]), ends(row)
                 for j in range(1, k):
                     t = j / k
                     yl, yr = al + t * (bl - al), ar + t * (br - ar)
-                    y = (ya + yb) / 2                 # midway between the neighbours' mean heights
+                    y = ya + (yb - ya) * t            # at the same fraction across as the baseline
                     dy = y - (yl + yr) / 2            # the interpolated baseline keeps its slope, centred on y
                     yl, yr = yl + dy, yr + dy
-                    if y - ya < 0.55 * pitch or yb - y < 0.55 * pitch:
-                        # no room for a line between the neighbours (the pitch was misread, or they
-                        # are one line the segmenter cut in two): filling would invent a row
+                    if y - ya < room * pitch or yb - y < room * pitch:
+                        # no room for a line between the neighbours: a line needs most of a pitch
+                        # of its own (its headline sits about eight tenths of a pitch above its
+                        # baseline), so a narrow gap holds no missed line. Over a commentary's
+                        # wider `room` that means a paragraph break, and the gap is noted so the
+                        # spacing check does not warn about it
+                        if room > 0.55:
+                            out[-1][0]["blank_after"] = True
+                            blank.append(len(out))
                         continue
                     if typical is not None:
                         ink = _ink(gray, block, (yl + yr) / 2, pitch) / max(typical, 1e-6)
