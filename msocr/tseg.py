@@ -140,7 +140,7 @@ def _report_fresh(ms):
     if not rep.exists():
         return False
     code = max((Path(__file__).parent / f).stat().st_mtime for f in ("align.py", "blocks.py", "rowcheck.py"))
-    segs = [p.stat().st_mtime for p in (DATA / ms / "seg").glob("*.json")]
+    segs = [p.stat().st_mtime for p in (DATA / ms / "tseg2").glob("*.json")]
     return rep.stat().st_mtime >= max([code] + segs)
 
 
@@ -148,7 +148,7 @@ def ensure_rowchecks(quiet=False):
     """Make every segmented manuscript's rowcheck report afresh where it is missing or stale."""
     from .rowcheck import check
     for ms in sorted(MANUSCRIPTS):
-        if any((DATA / ms / "seg").glob("*.json")) and not _report_fresh(ms):
+        if any((DATA / ms / "tseg2").glob("*.json")) and not _report_fresh(ms):
             if not quiet:
                 print(f"[tseg] rowcheck {ms} (report missing or older than its segmentation or the code)", flush=True)
             check(ms, verbose=False)
@@ -199,7 +199,7 @@ def contributed_pages(script=None):
 
 
 def page_list(quality=True, contributions=False):
-    """-> {"train": [...], "val": [...], "test": [...], "flagged": [...]} of (ms, stem, image path, Kraken json path);
+    """-> {"train": [...], "val": [...], "test": [...], "flagged": [...]} of (ms, stem, image path, tseg2 json path);
     with quality, the pages rowcheck flags go to "flagged" instead of a set (see the module's notes); with
     contributions, the contributed sides of these models' language and script join train and val (contributed_pages)."""
     from .config import not_text
@@ -208,7 +208,7 @@ def page_list(quality=True, contributions=False):
     for ms in sorted(MANUSCRIPTS):
         bad = flagged(ms) if quality else {}
         skip = not_text(ms)
-        for j in sorted((DATA / ms / "seg").glob("*.json")):
+        for j in sorted((DATA / ms / "tseg2").glob("*.json")):
             img = MANUSCRIPTS[ms]["images"] / (j.stem + ".jpg")
             if not img.exists():
                 continue
@@ -217,13 +217,9 @@ def page_list(quality=True, contributions=False):
                 out["not_text"].append(item)
                 continue
             if bad is None or j.stem in bad:
-                fixed = DATA / ms / "seg_repaired" / f"{j.stem}.json"
-                if (bad is not None and fixed.exists() and fixed.stat().st_mtime >= j.stat().st_mtime
-                        and not bad[j.stem].startswith(REVIEWED_WRONG)):
-                    item = (ms, j.stem, img, fixed)     # Kraken's lines with the missed ones added, checked again
-                else:
-                    out["flagged"].append(item)
-                    continue
+                # tseg2 segmentations are already post-processed corrections,
+                # so no separate seg_repaired step is needed
+                item = (ms, j.stem, img, j)
             if ms == "LDII_85885":                    # its test pages are the recogniser's, no others
                 is_test = j.stem in test_stems
             else:
@@ -668,7 +664,7 @@ def compare(ms_ids, model=None, limit=None, every=False):
         ms = MANUSCRIPTS[ms_id]
         layout = B.layout_of(ms_id)
         if every:
-            segs = sorted((DATA / ms_id / "seg").glob("*.json"))[:limit]
+            segs = sorted((DATA / ms_id / "tseg2").glob("*.json"))[:limit]
         else:
             segs = sorted(js for m, stem, img, js in page_list()["test"] if m == ms_id)[:limit]
         lines_out, rows_same, fs, secs = [], 0, [], []

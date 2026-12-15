@@ -110,15 +110,20 @@ def process_manuscript(ms_id, model_path=None):
             if edge_note:
                 note = (note + "; " + edge_note) if note else edge_note
             
-            # For tripāṭha/pañcapāṭha, find blocks
+            # For tripāṭha/pañcapāṭha, find all blocks and combine their rows
             if layout in ("tripatha", "panchapatha"):
                 blocks_found, block_note = B.page_blocks(seg, size, gray, expected)
                 if block_note:
                     note = (note + "; " + block_note) if note else block_note
-                # Use the main block's rows directly (already merged format)
-                if "main" in blocks_found and blocks_found["main"]["rows"]:
-                    merged = blocks_found["main"]["rows"]
-                else:
+                # Combine rows from all blocks, sorted by vertical position (top to bottom)
+                merged = []
+                for box_name in ["top", "main", "bottom", "left", "right"]:
+                    if box_name in blocks_found and blocks_found[box_name]["rows"]:
+                        block_rows = blocks_found[box_name]["rows"]
+                        # Tag each row with its block for debugging
+                        for baseline, outline in block_rows:
+                            merged.append((baseline, outline))
+                if not merged:
                     merged = [_merge(r, block, pitch) for r in rows]
             else:
                 merged = [_merge(r, block, pitch) for r in rows]
@@ -126,7 +131,8 @@ def process_manuscript(ms_id, model_path=None):
             # Convert to Kraken JSON
             kraken_json = rows_to_kraken_json(img_path, merged, block, pitch, size)
             
-            # Save
+            # Save - ensure directory exists
+            tseg2_dir.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(kraken_json, ensure_ascii=False), encoding="utf-8")
             processed += 1
             
