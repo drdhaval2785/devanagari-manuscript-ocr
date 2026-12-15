@@ -69,7 +69,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
 
-from .config import DATA, MANUSCRIPTS, ms_dir
+from .config import DATA, MANUSCRIPTS, SEG, ms_dir
 
 from .params import P as _P
 IMG_H = _P["segmenter"]["img_h"]            # the page is scaled to this height for the network
@@ -134,9 +134,14 @@ def _test_pages():
     return {Path(p).stem for p in f.read_text().split()} if f.exists() else set()
 
 
+def _report_name():
+    """The rowcheck report for the current segmentation (as in msocr.rowcheck.REPORT)."""
+    return "rowcheck.txt" if SEG == "seg" else f"rowcheck_{SEG}.txt"
+
+
 def _report_fresh(ms):
-    """Is data/<ms>/rowcheck.txt newer than the segmentation and the row finder's code?"""
-    rep = DATA / ms / "rowcheck.txt"
+    """Is data/<ms>/rowcheck[_<seg>].txt newer than the segmentation and the row finder's code?"""
+    rep = DATA / ms / _report_name()
     if not rep.exists():
         return False
     code = max((Path(__file__).parent / f).stat().st_mtime for f in ("align.py", "blocks.py", "rowcheck.py"))
@@ -145,7 +150,11 @@ def _report_fresh(ms):
 
 
 def ensure_rowchecks(quiet=False):
-    """Make every segmented manuscript's rowcheck report afresh where it is missing or stale."""
+    """Make every segmented manuscript's rowcheck report afresh where it is missing or stale.
+    Skipped when the tseg2 splits are present: their pages are already filtered by rowcheck."""
+    splits = DATA / "tseg2_splits" / "train_pages.txt"
+    if splits.exists() and splits.read_text(encoding="utf-8").strip():
+        return
     from .rowcheck import check
     for ms in sorted(MANUSCRIPTS):
         if any((DATA / ms / "tseg2").glob("*.json")) and not _report_fresh(ms):
@@ -160,7 +169,7 @@ REVIEWED_WRONG = "marked wrong in the review"
 def flagged(ms):
     """{image stem: reason} for the pages of a manuscript that rowcheck does not pass clean."""
     import re
-    rep = DATA / ms / "rowcheck.txt"
+    rep = DATA / ms / _report_name()
     out = {}
     if not rep.exists():
         return None                                   # unknown: page_list then trusts nothing of it
@@ -201,8 +210,30 @@ def contributed_pages(script=None):
 def page_list(quality=True, contributions=False):
     """-> {"train": [...], "val": [...], "test": [...], "flagged": [...]} of (ms, stem, image path, tseg2 json path);
     with quality, the pages rowcheck flags go to "flagged" instead of a set (see the module's notes); with
-    contributions, the contributed sides of these models' language and script join train and val (contributed_pages)."""
+    contributions, the contributed sides of these models' language and script join train and val (contributed_pages).
+    When data/tseg2_splits/{train,val,test}_pages.txt are present (generate_tseg2_splits.py: the filtered
+    58-manuscript set, split 70/15/15 within each manuscript), those pages are the set instead."""
     from .config import not_text
+    splits = DATA / "tseg2_splits"
+    files = {name: splits / f"{name}_pages.txt" for name in ("train", "val", "test")}
+    if all(f.exists() and f.read_text(encoding="utf-8").strip() for f in files.values()):
+        out = {"train": [], "val": [], "test": [], "flagged": [], "not_text": []}
+        for name, f in files.items():
+            for line in f.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) != 2 or parts[0] not in MANUSCRIPTS:
+                    continue
+                ms, image = parts
+                stem = image.rsplit(".", 1)[0]
+                img, js = MANUSCRIPTS[ms]["images"] / image, DATA / ms / "tseg2" / (stem + ".json")
+                if img.exists() and js.exists():
+                    out[name].append((ms, stem, img, js))
+        if out["train"]:
+            if contributions:
+                c = contributed_pages()
+                out["train"] += c["train"]
+                out["val"] += c["val"]
+            return out
     test_stems = _test_pages()
     out = {"train": [], "val": [], "test": [], "flagged": [], "not_text": []}
     for ms in sorted(MANUSCRIPTS):
