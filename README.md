@@ -435,6 +435,8 @@ manuscript is prepared in advance and how the segmentation is checked before any
 | `.venv/bin/python -m msocr.show LDII_45364 2_1 7_2` | The same for the named pages only (page ids as in the TEI, or image file names) |
 | `.venv/bin/python -m msocr.show LDII_45364 --warned` | Only the pages the row finder has a warning for, as `LDII_45364_warned.pdf`: the ones to look at first |
 | `.venv/bin/python -m msocr.show LDII_45364 2_1 --lines` | The page cut into its row strips, one under another (`show/<page>_lines.jpg`), with the page's draft or corrected text under each strip once it has been read: the quickest way to see whether a band cuts off the marks above the headline |
+| `MSOCR_SEG=tseg2 .venv/bin/python3 tools/worst_pages_pdf.py [--layout linear|tripatha|panchapatha] [--start N --end M]` | Ranks all segmented pages by tseg2's per-page F1 (against the reference segmentation), renders the worst [start, end) as a PDF with reference (green) + predicted pieces (red) + merged rows (blue). `--overlay {pieces,rows,both}` (default both). Output `tseg2_worst_pages.pdf` in repo root. Ranking cached in `logs/tseg2_page_f1.csv`. |
+| `MSOCR_SEG=tseg2 .venv/bin/python3 tools/compare_rows_pdf.py [--layout linear|tripatha|panchapatha] [--start N --end M]` | Compares tseg1 vs tseg2 merged rows on the same worst pages (from the cached tseg2 ranking). Reference in green, tseg1 rows in blue, tseg2 rows in orange. Output `compare_tseg2_rows.pdf`. |
 
 What a page picture shows: Kraken's pieces as thin blue lines; the rows the recogniser will read
 as numbered bands, red and green in turn so their overlap can be seen; a dashed band is a row the
