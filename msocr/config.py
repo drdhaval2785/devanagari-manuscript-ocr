@@ -111,7 +111,11 @@ def not_text(ms_id: str) -> set:
     (folio 0, by the corpus's numbering) and every page listed in data/<ms>/not_text.txt (one page id like 0001_1,
     or an image stem, per line; '#' starts a comment). The review's "not a text page" verdict adds to that file."""
     ms = MANUSCRIPTS[ms_id]
-    stems = {p.stem for p in ms["images"].glob("*.jpg") if p.stem.split("_")[-2].lstrip("0") == ""}
+    stems = set()
+    for p in ms["images"].glob("*.jpg"):
+        parts = p.stem.split("_")
+        if len(parts) >= 2 and parts[-2].lstrip("0") == "":
+            stems.add(p.stem)
     f = DATA / ms_id / "not_text.txt"
     if f.exists():
         for line in f.read_text(encoding="utf-8").splitlines():
