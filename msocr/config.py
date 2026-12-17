@@ -49,7 +49,7 @@ def _image_name_rv(num):
 # images by msocr/muktabodha.py): training_data/<text>/<commentary>/manuscripts/<library>_<n>/ beside the corpus, the
 # transcription at training_data/<text>/<commentary>/transcriptions/<id>.xml, registered with it when it is there.
 TRAINING = CORPUS.parent / "training_data"
-LIBRARIES = ("LDII", "AKGM", "RTJ", "UPSS", "MB")     # LDII and AKGM as below; RTJ = Shri Raghunath Temple MSS Library, Jammu;
+LIBRARIES = ("LDII", "AKGM", "RTJ", "UPSS", "MB", "AS")     # LDII and AKGM as below; RTJ = Shri Raghunath Temple MSS Library, Jammu;
                                                 # UPSS = Uttar Pradesh Sanskrit Sansthan, Lucknow;
                                                 # MB = Mahabharata commentaries (Pollock photographs, training_data)
 
@@ -72,6 +72,19 @@ def _discover():
 
 
 MANUSCRIPTS = _discover()
+# AS_001 and AS_002: ad-hoc Sharada manuscripts in training_data/midf (not found by _discover glob)
+MANUSCRIPTS["AS_001"] = {
+    "images": TRAINING / "midf" / "AS_001" / "raw",
+    "image_name": lambda num: f"pg{int(num):02d}.jpg",
+    "text": "midf",
+    "commentary": "midf",
+}
+MANUSCRIPTS["AS_002"] = {
+    "images": TRAINING / "midf" / "AS_002" / "raw",
+    "image_name": lambda num: f"pg{int(num):02d}.jpg",
+    "text": "midf",
+    "commentary": "midf",
+}
 # manuscripts with a transcription (used for training from the TEI): the editor's own git-tracked file, in the editions
 # folder beside the corpus (edit_manuscripts/<text>/<commentary>/transcriptions/), not the corpus's copy, which is an older
 # snapshot (2026-10-10). MSOCR_TEI_LDII_85885 names another file. After it changes: gt.extract, align (seg and

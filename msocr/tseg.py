@@ -37,11 +37,11 @@ Only pages Kraken got right are used, in all three sets
   the ones to look at with `python -m msocr.show <ms> --warned`. The pages of each set are chosen by a hash of their names, so they stay the
   same however many pages are added.
 
-    python -m msocr.tseg train --run tseg1 --reviewed [--epochs 24]
+    python -m msocr.tseg train --run tseg2 --reviewed [--epochs 24]
         --reviewed says Kraken's segmentation has been checked (rowcheck reports, flagged pages looked at);
         without it nothing is trained: the network learns whatever Kraken did, right or wrong
         trains; data/tseg/models/<run>/ gets train.log, history.csv, best.pt
-    python -m msocr.tseg segment AKGM_0025383 [--model data/tseg/models/tseg1/best.pt] [--pages 0001_2 ...] [--redo]
+    python -m msocr.tseg segment AKGM_0025383 [--model data/tseg/models/tseg2/best.pt] [--pages 0001_2 ...] [--redo]
         writes data/<ms>/seg_torch/<image stem>.json for every page image (or the pages named)
     python -m msocr.tseg compare AKGM_0025383 LDII_85885 [--model ...] [--all]
         on the manuscript's test pages (never trained on; --all for every page Kraken has segmented): how
@@ -84,7 +84,7 @@ VAL_EVERY = 25
 SEED = 20261123
 OUT_DIR = "seg_torch"
 MODELS = DATA / "tseg" / "models"
-DEFAULT_RUN = "tseg1"
+DEFAULT_RUN = "tseg2"
 
 
 def device():
@@ -581,7 +581,7 @@ def agreement(pred_lines, ref_lines, tol):
 def train(run, epochs=24, batch=8, lr=1e-3, workers=4, contributions=True, script=None, init=None, height=IMG_H):
     """script: train on the pages of another script that people drew the lines of (msocr.pagegt: its train, val and
     test sets, by manuscript) instead of Kraken's segmentation of the Devanagari manuscripts; init: start from a
-    trained model's weights (tseg1's: what it learned of lines in general carries over); height: the page's height
+    trained model's weights (tseg2's: what it learned of lines in general carries over); height: the page's height
     for the network (a script's own: its pack's pipeline.json says it to Manuscribe)"""
     torch.manual_seed(SEED)
     random.seed(SEED)
@@ -777,7 +777,7 @@ if __name__ == "__main__":
         if not args.reviewed and not args.script:
             print("[tseg] not training: Kraken's segmentation has not been marked as reviewed. Check the rowcheck reports\n"
                   "       and the flagged pages first (data/<ms>/rowcheck.txt, msocr.show <ms> --warned), then run\n"
-                  "       python -m msocr.tseg train --run tseg1 --reviewed", flush=True)
+                  "       python -m msocr.tseg train --run tseg2 --reviewed", flush=True)
             sys.exit(0)
         train(args.run, args.epochs, args.batch, lr=args.lr, workers=args.workers, contributions=not args.no_contributions,
               script=args.script, init=args.init, height=args.height)
