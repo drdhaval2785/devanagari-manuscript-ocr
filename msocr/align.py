@@ -11,7 +11,8 @@ and sometimes splits one line into fragments. This step:
      pieces cluster, rows are built from pieces that together cover half the block, and a
      filled-in row is only kept where the page has ink,
   3. discards everything else (margins, interlinear notes, specks),
-  4. accepts the page only if the number of rows equals the number of transcribed lines,
+  4. accepts the page only if the number of rows equals the number of transcribed lines
+     (or pairs the first k rows and lines listed in data/<ms>/manual_align.json),
   5. pairs row k with transcribed line k and writes a PAGE-XML file for Kraken.
 
 Pages that fail the count check are left out of training and listed in the report.
@@ -782,7 +783,13 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
     for r in gt.load(ms_id):
         by_image[r["image"]].append(r)
 
+    # Manual pairings, where the row count differs from the transcription: data/<ms>/manual_align.json
+    # maps page image -> the number k of top rows to pair, in order, with the first k transcribed lines.
+    manual_path = d / "manual_align.json"
+    manual = json.loads(manual_path.read_text(encoding="utf-8")) if manual_path.exists() else {}
+
     accepted, rejected, fragments_joined, line_heights = [], [], 0, []
+    accepted_lines = {}
     print(f"[align] {ms_id}: pairing detected lines ({seg_name}) with transcribed lines")
     for image in sorted(by_image):
         gt_lines = by_image[image]        # order in the TEI file; its n= numbers have typos
@@ -796,15 +803,22 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
             size = im.size
             gray = np.asarray(im.convert("L"))
         rows, block, pitch, note = find_rows(seg, size[0], gray)
-        if len(rows) != len(gt_lines):
-            rejected.append((image, f"found {len(rows)} rows, transcription has {len(gt_lines)} ({note})"))
-            continue
-        # Right count is not enough: a missed line plus a stray note also adds up. Rows of a
-        # page are evenly spaced, so a gap of two line-heights or a row squeezed in betrays it.
-        problem = uneven(rows, pitch)
-        if problem:
-            rejected.append((image, f"{problem}: a line was probably missed and a note counted instead"))
-            continue
+        keep = manual.get(image)
+        if keep is not None:
+            if not isinstance(keep, int) or not 1 <= keep <= min(len(rows), len(gt_lines)):
+                raise ValueError(f"manual_align.json: {ms_id} {image}: keep {keep!r} not in 1..{min(len(rows), len(gt_lines))}")
+            print(f"  manual {image}: kept {keep} of {len(rows)} rows / {len(gt_lines)} transcribed lines")
+            rows, gt_lines = rows[:keep], gt_lines[:keep]
+        else:
+            if len(rows) != len(gt_lines):
+                rejected.append((image, f"found {len(rows)} rows, transcription has {len(gt_lines)} ({note})"))
+                continue
+            # Right count is not enough: a missed line plus a stray note also adds up. Rows of a
+            # page are evenly spaced, so a gap of two line-heights or a row squeezed in betrays it.
+            problem = uneven(rows, pitch)
+            if problem:
+                rejected.append((image, f"{problem}: a line was probably missed and a note counted instead"))
+                continue
         merged = [_merge(r, block, pitch) for r in rows]
         fragments_joined += sum(len(r) - 1 for r in rows)
         for _, poly in merged:
@@ -817,6 +831,7 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
             xml_path.with_suffix(".json").write_text(json.dumps([{"baseline": [list(map(float, q)) for q in b], "outline": [list(map(float, q)) for q in p], "text": g["text"]}
                                                                  for (b, p), g in zip(merged, gt_lines)], ensure_ascii=False), encoding="utf-8")
         accepted.append(xml_path)
+        accepted_lines[xml_path.name] = len(gt_lines)
 
         if len(accepted) <= preview:      # picture of what the recogniser will be shown
             with Image.open(img_path) as im:
@@ -828,7 +843,7 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
                 im.save(prev_dir / image)
 
     total = len(by_image)
-    print(f"  pages accepted : {len(accepted)}/{total}  ({sum(len(v) for k, v in by_image.items() if (xml_dir / (k.rsplit('.',1)[0]+'.xml')) in accepted)} lines)")
+    print(f"  pages accepted : {len(accepted)}/{total}  ({sum(accepted_lines.values())} lines)")
     print(f"  pages rejected : {len(rejected)}")
     for image, why in rejected[:40]:
         print(f"     {image}: {why}")
