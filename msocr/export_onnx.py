@@ -92,14 +92,22 @@ def main():
     ap.add_argument("--spacer", default="full_e10_s1")
     ap.add_argument("--overwrite", action="store_true", help="make the day's pack again under its own name")
     ap.add_argument("--lm", help="the language model build to put in the pack (data/lm/<build>; default the newest; 'none' for none)")
+    ap.add_argument("--script", help="the language-script tag for this pack (e.g. sa-Shrd for Sanskrit in Sharada, sa-Deva for Sanskrit in Devanagari)")
     a = ap.parse_args()
     sys.path.insert(0, SPACER)
     spacer_spec = json.load(open(os.path.join(SPACER, "spacer.json"), encoding="utf-8"))
     day, k = f"{datetime.date.today():%Y%m%d}", 0
-    name = f"pack-{day}-p{PIPELINE_VERSION}-s{spacer_spec['version']}"
+    script_part = f"-{a.script}" if a.script else ""
+    if a.script:
+        name = f"pack-{day}{script_part}"
+    else:
+        name = f"pack-{day}{script_part}-p{PIPELINE_VERSION}-s{spacer_spec['version']}"
     while (DATA / "model_pack" / name).exists() and not a.overwrite:
         k += 1
-        name = f"pack-{day}{chr(ord('a') + k)}-p{PIPELINE_VERSION}-s{spacer_spec['version']}"
+        if a.script:
+            name = f"pack-{day}{script_part}{chr(ord('a') + k)}"
+        else:
+            name = f"pack-{day}{script_part}{chr(ord('a') + k)}-p{PIPELINE_VERSION}-s{spacer_spec['version']}"
     out = DATA / "model_pack" / name
     out.mkdir(parents=True, exist_ok=True)
 
@@ -170,6 +178,7 @@ def main():
         "runtime": "ONNX Runtime (Web 1.31.1 measured); opset 17",
         "models": models,
         "lm": lm,
+        "script": a.script,
         "files": {f: sha256(out / f) for f in ("pipeline.json", "spacer.json", "recogniser_chars.json")},
         "licence": f"weights: {LICENCE_NOTE}; training data: the developer's own manuscripts, manuscripts transcribed by Muktabodha (CC BY-NC 4.0) and, for the spacer, CC BY-SA/CC0 texts (Pramāṇa)",
     }

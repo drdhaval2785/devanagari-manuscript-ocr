@@ -85,6 +85,12 @@ MANUSCRIPTS["AS_002"] = {
     "text": "midf",
     "commentary": "midf",
 }
+MANUSCRIPTS["AS_003"] = {
+    "images": TRAINING / "midf" / "AS_003" / "raw",
+    "image_name": lambda num: f"pg{int(num):02d}.jpg",
+    "text": "midf",
+    "commentary": "midf",
+}
 # manuscripts with a transcription (used for training from the TEI): the editor's own git-tracked file, in the editions
 # folder beside the corpus (edit_manuscripts/<text>/<commentary>/transcriptions/), not the corpus's copy, which is an older
 # snapshot (2026-10-10). MSOCR_TEI_LDII_85885 names another file. After it changes: gt.extract, align (seg and

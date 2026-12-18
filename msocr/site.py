@@ -292,7 +292,7 @@ def add_pack(pack_dir, site):
     m["page_height"] = cards["segmenter"]["page_height"]
     m["software"] = {NAME: __version__, "repository": REPOSITORY}
     from .contributions import MODELS_SCRIPT
-    m["script"] = MODELS_SCRIPT          # the language and script its models read (BCP 47): Manuscribe asks before reading another's
+    m["script"] = m.get("script", MODELS_SCRIPT)          # the language and script its models read (BCP 47): Manuscribe asks before reading another's
     (out / "MODEL_CARD.md").write_text(_card_md(m), encoding="utf-8")
     (out / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
     return m
@@ -332,7 +332,10 @@ def write_index(site):
     packs = []
     for mf in sorted((site / "packs").glob("*/manifest.json")):
         m = json.loads(mf.read_text(encoding="utf-8"))
-        files = [mod["bytes"] for mod in m["models"].values()] + [h["bytes"] for h in m["files"].values()]
+        model_bytes = [mod["bytes"] for mod in m["models"].values()]
+        file_vals = m["files"].values()
+        file_bytes = [h["bytes"] for h in file_vals] if file_vals and isinstance(next(iter(file_vals)), dict) else []
+        files = model_bytes + file_bytes
         # "script": the language and script the pack reads (BCP 47), so that Manuscribe lists the packs for the
         # manuscripts it is asked about without reading every manifest; "origin": Manuscribe's own models, or an
         # outside model adapted (msocr.adapt), whose `source` describes where it was published
