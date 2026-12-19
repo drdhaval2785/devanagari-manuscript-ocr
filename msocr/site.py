@@ -68,7 +68,7 @@ def _recogniser_lineage(source):
         base = None
         if log.exists():
             text = log.read_text(encoding="utf-8", errors="replace")
-            starts = re.findall(r"starting from (\S+)", text)
+            starts = [s for s in re.findall(r"starting from (\S+)", text) if s != "blank"]   # "blank weights": scratch
             base = Path(starts[-1]) if starts else None
             m = re.findall(r"training on \d+ \((\d+) lines\)", text) or re.findall(r"training lines\s*:\s*([\d,]+)", text)
             if m:
@@ -91,7 +91,7 @@ def _muktabodha(lineage):
     """The Muktabodha manuscripts a recogniser learned from (any run of its lineage): [{manuscript, etext, title}], from
     their configs in data/muktabodha/ and, for those taken from the MIDF dataset, data/midf/ (which also names the
     dataset's id: "midf")."""
-    from .config import DATA
+    from .config import DATA, MANUSCRIPTS
     out, seen = [], set()
     for step in lineage:
         for ms in step.get("sources", []):
@@ -100,9 +100,20 @@ def _muktabodha(lineage):
                 continue
             seen.add(ms)
             if f.exists():
-                et = Path(json.loads(f.read_text(encoding="utf-8"))["etext"]).name
+                cfg = json.loads(f.read_text(encoding="utf-8"))
+                et = Path(cfg["etext"]).name
                 cat = re.search(r"M\d{4,5}", et)
-                out.append({"manuscript": ms, "etext": cat.group(0) if cat else et, "title": et.split("-M")[0]})
+                etext, title = (cat.group(0) if cat else et), et.split("-M")[0]
+                tei = MANUSCRIPTS.get(ms, {}).get("tei")
+                if tei and Path(tei).exists():        # a clean e-text's file name need not hold its title and number
+                    xml = Path(tei).read_text(encoding="utf-8", errors="replace")
+                    t = re.search(r"<title[^>]*>([^<]+)</title>", xml)
+                    n = re.search(r"\be-text\s+(M\d{4,5})\b", xml)
+                    if t:
+                        title = re.sub(r"\s+", " ", t.group(1)).strip()
+                    if n:
+                        etext = n.group(1)
+                out.append({"manuscript": ms, "etext": etext, "title": title})
             else:
                 cfg = json.loads(g.read_text(encoding="utf-8"))
                 out.append({"manuscript": ms, "etext": cfg["midf"], "title": cfg["title"], "midf": cfg["midf"]})
@@ -196,13 +207,23 @@ def _card_md(m):
     lines += [f"- {ms}: {n}" for ms, n in sorted(seg["manuscripts"].items())]
     h = seg["page_height"]
     lines += ["", f"Training images are {h['p10']}–{h['p90']} px high (median {h['median']}); Manuscribe renders a side "
-              f"at about the median.", "", "## Recogniser", "",
-              f"Characters: {m['models']['recogniser']['classes'] - 1}. Trained, run after run:", ""]
+              f"at about the median.", "", "## Recogniser", ""]
+    mm = m["models"]["recogniser"]
+    head = f"Characters: {mm['classes'] - 1}."
+    if mm.get("pass") is not None:
+        head += f" Best pass {mm['pass']}"
+        if mm.get("val_cer") is not None:
+            head += f" (validation mean CER {mm['val_cer']:.2f} %)"
+        head += "."
+    lines += [head + " Trained, run after run:", ""]
     for s in reversed(rec["lineage"]):
         on = (f"{len(s['sources'])} manuscripts at once, each given the same share of every pass: {', '.join(s['sources'])}"
               if s.get("sources") else s["manuscript"])
         lines.append(f"- `{s['run']}` on {on}" + (f", {s['lines']} lines" if s.get("lines") else "")
                      + (", cut from the U-Net's segmentation as Manuscribe cuts them" if s.get("lines_from") == "seg_torch" else ""))
+    own_as = sorted({ms for s in rec["lineage"] for ms in s.get("sources", []) if ms.startswith("AS_")})
+    if own_as:
+        lines += ["", "The transcriptions of " + ", ".join(own_as) + " are the developer's own."]
     if rec.get("muktabodha"):
         lines += ["", "The transcriptions of " + ", ".join(f"{x['manuscript']} ({x['title']}, e-text {x['etext']})" for x in rec["muktabodha"])
                   + " are Muktabodha Indological Research Institute's diplomatic e-texts (muktabodha.org, CC BY-NC 4.0), typed from "
