@@ -108,6 +108,10 @@ def resolve_page(ms, spec, images):
 
 
 def folio_side(stem):
+    m = re.fullmatch(r"pg(\d+)", stem)          # AS_003/AS_004: pg01, pg02 ... are 1r, 1v ...
+    if m:
+        n = int(m.group(1))
+        return (n + 1) // 2, "r" if n % 2 else "v"
     *_, folio, side = stem.split("_")
     return int(folio), side
 
