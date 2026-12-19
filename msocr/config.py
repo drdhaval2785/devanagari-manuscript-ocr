@@ -85,11 +85,20 @@ MANUSCRIPTS["AS_002"] = {
     "text": "midf",
     "commentary": "midf",
 }
+def _image_name_as_folio(num):
+    """AS_003's TEI labels pages by folio side: 1r, 1v, 2r ... -> pg01.jpg, pg02.jpg, pg03.jpg ..."""
+    m = re.fullmatch(r"(\d+)([rv])", str(num))
+    if m:
+        num = (int(m.group(1)) - 1) * 2 + (1 if m.group(2) == "r" else 2)
+    return f"pg{int(num):02d}.jpg"
+
+
 MANUSCRIPTS["AS_003"] = {
     "images": TRAINING / "midf" / "AS_003" / "raw",
-    "image_name": lambda num: f"pg{int(num):02d}.jpg",
+    "image_name": _image_name_as_folio,
     "text": "midf",
     "commentary": "midf",
+    "tei": TRAINING / "midf" / "AS_003.xml",
 }
 # manuscripts with a transcription (used for training from the TEI): the editor's own git-tracked file, in the editions
 # folder beside the corpus (edit_manuscripts/<text>/<commentary>/transcriptions/), not the corpus's copy, which is an older

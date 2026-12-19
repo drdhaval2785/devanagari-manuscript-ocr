@@ -803,6 +803,10 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
             size = im.size
             gray = np.asarray(im.convert("L"))
         rows, block, pitch, note = find_rows(seg, size[0], gray)
+        if len(rows) >= 3:
+            rows, edge_note = fill_edge_rows(rows, block, pitch, gray)
+            if edge_note:
+                note += "; " + edge_note
         keep = manual.get(image)
         if keep is not None:
             if not isinstance(keep, int) or not 1 <= keep <= min(len(rows), len(gt_lines)):
