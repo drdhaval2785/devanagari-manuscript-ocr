@@ -864,6 +864,7 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
     # for a while (a transcription slip, say) comes back to its own set, not to train
     record_path = d / "split_pages.tsv"
     record = dict(ln.split("\t") for ln in record_path.read_text().split("\n") if "\t" in ln) if record_path.exists() else {}
+    ignore = {s for s, n in record.items() if n == "ignore"}          # pages kept out of training and scoring on purpose
     first = sfx if all((d / f"{n}{sfx}.txt").exists() for n in ("train", "val", "test")) else ""
     if record or all((d / f"{n}{first}.txt").exists() for n in ("train", "val", "test")):
         # keep every page in the set it was first given (for another segmentation, the set Kraken's gave it), so scores
@@ -871,18 +872,20 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
         old = {n: {stem(p) for p in (d / f"{n}{first}.txt").read_text().split()} if (d / f"{n}{first}.txt").exists() else set()
                for n in ("train", "val", "test")}
         for s, n in record.items():         # the record (the set first given) over the lists of the last run
+            if n == "ignore":
+                continue
             for m in old:
                 old[m].discard(s)
             old[n].add(s)
         ok = {stem(p): str(p) for p in accepted}
-        test = sorted(ok[s] for s in old["test"] if s in ok)
-        val = sorted(ok[s] for s in old["val"] if s in ok)
-        train = sorted(p for s, p in ok.items() if s not in old["test"] and s not in old["val"])
+        test = sorted(ok[s] for s in old["test"] if s in ok and s not in ignore)
+        val = sorted(ok[s] for s in old["val"] if s in ok and s not in ignore)
+        train = sorted(p for s, p in ok.items() if s not in old["test"] and s not in old["val"] and s not in ignore)
         print("  split: kept the existing assignment of pages" + (" (Kraken's set's)" if sfx and not first else "")
               + " (pages that no longer pair left out, and remembered in split_pages.tsv)")
     else:
         rng = random.Random(SEED)
-        pages = sorted(str(p) for p in accepted)
+        pages = sorted(str(p) for p in accepted if stem(p) not in ignore)
         rng.shuffle(pages)
         test = sorted(pages[:TEST_PAGES])
         n_val = max(1, round(VAL_FRACTION * (len(pages) - TEST_PAGES)))
