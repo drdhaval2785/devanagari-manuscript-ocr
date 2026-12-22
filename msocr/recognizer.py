@@ -63,7 +63,7 @@ from rapidfuzz.distance import Levenshtein
 
 from .aksara import ger
 from .chunks import split_text
-from .config import ms_dir
+from .config import DATA, ms_dir
 
 from .params import P as _P
 HEIGHT = _P["recogniser"]["height"]
@@ -160,6 +160,16 @@ def load_split(ms_id, split, limit=None, seg="seg"):
     single-threaded this took 155 s for the pool's 58,000 lines on the M2 Pro (2026-11-27)."""
     from concurrent.futures import ThreadPoolExecutor
     files = sorted((lines_dir(ms_id, seg) / split).glob("*.png"))
+    if limit:
+        files = files[:limit]
+    with ThreadPoolExecutor(8) as pool:
+        return list(pool.map(_load_one, files))
+
+
+def load_dir(dir_path, limit=None):
+    """Load line images and gt.txt files from an arbitrary directory."""
+    from concurrent.futures import ThreadPoolExecutor
+    files = sorted(Path(dir_path).glob("*.png"))
     if limit:
         files = files[:limit]
     with ThreadPoolExecutor(8) as pool:
@@ -420,6 +430,135 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
           f"Best validation CER {best:.2f}% at pass {best_ep}.")
     print(f"  best model : {run_dir / 'best.pt'}")
     print(f"  history    : {run_dir / 'history.csv'}")
+    return history
+
+
+def pretrain(synth_dir="data/synth/sharada_v1/lines", run="synth1", max_passes=25, lrate=1e-3, threads=6, seed=0, batch_pieces=16, batch_lines=8, base=None):
+    run_dir = DATA / "synth" / "models" / run
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sys.stdout = _Tee(sys.__stdout__, open(run_dir / "train.log", "a", encoding="utf-8"))
+    torch.manual_seed(seed)
+    torch.set_num_threads(threads)
+    rng = random.Random(seed)
+
+    print(f"\n[pretrain] run '{run}' on synthetic data from {synth_dir}"
+          + (f", continuing from {base}" if base else ", starts blank")
+          + f"   ({time.strftime('%Y-%m-%d %H:%M')})")
+    train_lines = load_dir(Path(synth_dir) / "train")
+    val_lines = load_dir(Path(synth_dir) / "val")
+
+    if base:
+        net, chars, ck = load_model(base)
+        stage = "lines"
+        print(f"  base model       : {base} (pass {ck.get('pass', '?')}, val CER {ck.get('val_cer', float('nan')):.2f}%)")
+        print(f"  alphabet         : {len(chars)} characters from base model")
+    else:
+        base_model_path = DATA / "pool" / "models" / "sharada5" / "best.pt"
+        if base_model_path.exists():
+            _, chars, _ = load_model(base_model_path)
+            print(f"  alphabet         : loaded {len(chars)} characters from sharada5 model")
+        else:
+            chars = sorted(set("".join(s[1] for s in train_lines)))
+            print(f"  alphabet         : inferred {len(chars)} characters from synthetic training lines")
+        net = Recognizer(len(chars) + 1)
+        stage = "pieces"
+
+    c2i = {c: i + 1 for i, c in enumerate(chars)}
+    net = net.to(DEVICE)
+    opt = torch.optim.AdamW(net.parameters(), lrate, weight_decay=1e-4)
+    n_chars = sum(len(s[1]) for s in train_lines)
+
+    print(f"  training lines   : {len(train_lines):,} ({n_chars:,} characters)")
+    print(f"  validation lines : {len(val_lines):,}")
+    print(f"  model            : {sum(p.numel() for p in net.parameters()) / 1e6:.1f} million weights"
+          + (", starts from base" if base else ", starts blank (random)"))
+    if stage == "pieces":
+        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes; then stage 2 (whole lines)\n")
+    else:
+        print("  training whole lines directly (base already trained); stops after 8 flat passes or max passes\n")
+    print("  pass | stage  | loss/char | val CER % | change  | best CER % (pass) | min  | verdict")
+    print("  -----+--------+-----------+-----------+---------+-------------------+------+---------------------------")
+
+    filtered_train = [(x, "".join(c for c in t if c in c2i), name) for x, t, name in train_lines]
+    filtered_val = [(x, "".join(c for c in t if c in c2i), name) for x, t, name in val_lines]
+    history, best, best_ep, flat, t_start = [], None, 0, 0, time.time()
+    mark = None
+    if base:
+        init_cer, init_pairs = evaluate(net, filtered_val, chars)
+        best, best_ep = init_cer, 0
+        state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": 0, "val_cer": init_cer, "lines": "synth", "base": str(base)}
+        torch.save(state, run_dir / "best.pt")
+        torch.save(state, run_dir / "last.pt")
+        print(f"     0 | init   |         - | {init_cer:9.2f} |    -    | {best:9.2f} (  0)   |  0.0 | base model before synthetic training")
+        history.append({"pass": 0, "stage": "init", "loss_per_char": "", "val_cer": round(init_cer, 3), "best_cer": round(best, 3),
+                        "minutes": 0.0, "total_minutes": 0.0, "lr": lrate, "verdict": "before synthetic training"})
+
+    for ep in range(1, max_passes + 1):
+        t_ep = time.time()
+        samples = make_pieces(filtered_train, rng) if stage == "pieces" else filtered_train
+        plan = batches(samples, batch_pieces if stage == "pieces" else batch_lines, rng)
+        net.train()
+        tot_loss = tot_chars = 0
+        for bi, idx in enumerate(plan, 1):
+            x, lens = collate(samples, idx, aug=True)
+            logp = net(x.to(DEVICE)).log_softmax(-1)
+            tg = torch.tensor([c2i[c] for i in idx for c in samples[i][1]])
+            tl = torch.tensor([len(samples[i][1]) for i in idx])
+            loss = nn.functional.ctc_loss(logp.permute(1, 0, 2), tg, lens, tl, reduction="sum", zero_infinity=True)
+            opt.zero_grad()
+            (loss / len(idx)).backward()
+            nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+            opt.step()
+            tot_loss += loss.item()
+            tot_chars += int(tl.sum())
+
+        cer, pairs = evaluate(net, filtered_val, chars)
+        prev = history[-1]["val_cer"] if history else None
+        improved = best is None or cer < best
+        if mark is None or cer < mark - 0.1:
+            mark, flat = cer, 0
+        elif stage == "lines":
+            flat += 1
+        if improved:
+            best, best_ep = cer, ep
+            torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": cer,
+                        "lines": "synth", "base": str(base) if base else None}, run_dir / "best.pt")
+        torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": cer,
+                    "lines": "synth", "base": str(base) if base else None}, run_dir / "last.pt")
+
+        note = ""
+        if stage == "pieces" and (cer < PIECES_UNTIL_CER or ep >= PIECES_MAX_PASSES):
+            stage, flat, note = "lines", 0, "  -> switching to whole lines next pass"
+        if prev is None:
+            verdict = "first measurement"
+        elif flat == 0:
+            verdict = "improving"
+        else:
+            verdict = f"no real gain for {flat} pass(es)"
+        if flat and flat % 3 == 0:
+            for g in opt.param_groups:
+                g["lr"] *= 0.5
+            note += f"  -> learning rate halved to {opt.param_groups[0]['lr']:.1e}"
+        stop = stage == "lines" and flat >= 8
+        if stop:
+            verdict = "PLATEAU: stopping"
+
+        row = {"pass": ep, "stage": "pieces" if note.startswith("  -> switching") else stage, "loss_per_char": round(tot_loss / tot_chars, 4),
+               "val_cer": round(cer, 3), "best_cer": round(best, 3), "minutes": round((time.time() - t_ep) / 60, 2),
+               "total_minutes": round((time.time() - t_start) / 60, 1), "lr": opt.param_groups[0]["lr"], "verdict": verdict}
+        history.append(row)
+        change = "   -   " if prev is None else f"{cer - prev:+7.2f}"
+        print(f"  {ep:4d} | {row['stage']:6s} | {row['loss_per_char']:9.3f} | {cer:9.2f} | {change} | "
+              f"{best:9.2f} ({best_ep:3d})   | {row['minutes']:4.1f} | {verdict}{note}")
+        with open(run_dir / "history.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(row.keys()))
+            w.writeheader()
+            w.writerows(history)
+        if stop:
+            break
+
+    print(f"\n[pretrain] finished: {len(history)} passes in {history[-1]['total_minutes']} min. Best validation CER {best:.2f}% at pass {best_ep}.")
+    print(f"  best model : {run_dir / 'best.pt'}")
     return history
 
 
@@ -941,9 +1080,10 @@ def test(ms_id, run="run1", show=5, model=None, seg="seg", lm=None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["train", "test", "finetune", "pool", "recut"])
+    ap.add_argument("command", choices=["train", "test", "finetune", "pool", "recut", "pretrain"])
     ap.add_argument("--base", default=str(ms_dir("LDII_85885") / "models" / "run3" / "best.pt"),
                     help="model to fine-tune or pool from (pool --scratch ignores it)")
+    ap.add_argument("--pretrain-base", help="pretrain: continue synthetic training from this model instead of blank")
     ap.add_argument("--scratch", action="store_true", help="pool: start from random weights on all manuscripts, with the pieces warm-up, instead of continuing --base")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--passes", type=int, default=30)
@@ -967,6 +1107,9 @@ if __name__ == "__main__":
     if a.command == "pool":
         pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
              threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch)
+        raise SystemExit
+    if a.command == "pretrain":
+        pretrain(run=a.run, max_passes=a.max_passes, lrate=a.lrate or 1e-3, threads=a.threads, seed=a.seed, base=a.pretrain_base)
         raise SystemExit
     if len(a.ms_id) != 1:
         ap.error(f"{a.command} takes exactly one manuscript")
