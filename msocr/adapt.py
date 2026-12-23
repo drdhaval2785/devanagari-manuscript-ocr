@@ -321,8 +321,9 @@ def bidi_data(chars):
 def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, licence, card, seg_from=None, page_height=None, pipeline=3, shared=None, order=None, fetch=None):
     """an adapted pack in site/packs/<pid>/: the recogniser and its characters, Manuscribe's segmenter and pipeline.json,
     or those of the adapted pack seg_from (NDL's line detector, which Manuscribe fetches from NDL: not copied here). With
-    `shared` the recogniser is kept once for the packs that read with it, in site/shared/<shared>/, and the manifest's
-    `fetch` is the path to it from the pack's folder (pipeline 6)"""
+    `shared` the recogniser is kept once for the packs that read with it, in site/recogniser/adapted/<shared>/,
+    and the manifest's `fetch` is the path to it from the pack's folder (pipeline 6). pipeline.json is kept once in
+    site/pipeline/v<pipeline>/."""
     d = site / "packs" / pid
     d.mkdir(parents=True, exist_ok=True)
     src_dir, src = (site / "packs" / seg_from, json.loads((site / "packs" / seg_from / "manifest.json").read_text(encoding="utf-8"))) if seg_from else own_pack(site)
@@ -336,12 +337,16 @@ def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, 
         rec_path = keep / "recogniser.onnx"
         (d / "recogniser.onnx").unlink(missing_ok=True)
     elif shared:
-        sd = site / "shared" / shared
+        sd = site / "recogniser" / "adapted" / shared
         sd.mkdir(parents=True, exist_ok=True)
         if not (sd / "recogniser.onnx").exists() or sha256(sd / "recogniser.onnx") != sha256(recogniser_file):
             shutil.copyfile(recogniser_file, sd / "recogniser.onnx")
         rec_path = sd / "recogniser.onnx"
         (d / "recogniser.onnx").unlink(missing_ok=True)
+        # the recogniser's characters go beside it (chars is already in memory)
+        chars_dst = sd / "recogniser_chars.json"
+        chars_dst.write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
+        chars_fetch = f"../../recogniser/adapted/{shared}/recogniser_chars.json"
     else:
         shutil.copyfile(recogniser_file, d / "recogniser.onnx")
         rec_path = d / "recogniser.onnx"
@@ -356,13 +361,24 @@ def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, 
             (d / seg["file"]).unlink(missing_ok=True)
         else:
             shutil.copyfile(src_dir / seg["file"], d / seg["file"])
-    shutil.copyfile(src_dir / "pipeline.json", d / "pipeline.json")
-    files = {name: {"sha256": sha256(d / name), "bytes": (d / name).stat().st_size} for name in ("pipeline.json", "recogniser_chars.json")}
+    # pipeline.json kept once per version
+    pj_src = src_dir / "pipeline.json"
+    pj_dst = site / "pipeline" / f"v{pipeline}" / "pipeline.json"
+    pj_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not pj_dst.exists() or sha256(pj_dst) != sha256(pj_src):
+        shutil.copy2(pj_src, pj_dst)
+    pipeline_fetch = f"../../pipeline/v{pipeline}/pipeline.json"
+    files = {"pipeline.json": {"sha256": sha256(pj_dst), "bytes": pj_dst.stat().st_size, "fetch": pipeline_fetch}}
+    if shared:
+        files["recogniser_chars.json"] = {"sha256": sha256(chars_dst), "bytes": chars_dst.stat().st_size, "fetch": chars_fetch}
+    else:
+        chars_path = d / "recogniser_chars.json"
+        files["recogniser_chars.json"] = {"sha256": sha256(chars_path), "bytes": chars_path.stat().st_size}
     rec = {"file": "recogniser.onnx", "sha256": sha256(rec_path), "bytes": rec_path.stat().st_size,
            "chars": "recogniser_chars.json", "classes": len(chars) + 1, "licence": licence, "run": source["name"],
            "prepare": prepare, "decode": how, "source": source, "card": card}
     if shared:
-        rec["fetch"] = f"../../shared/{shared}/recogniser.onnx"
+        rec["fetch"] = f"../../recogniser/adapted/{shared}/recogniser.onnx"
     if fetch:
         rec["fetch"] = fetch
     m = {"pack": pid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "origin": "adapted", "script": script,
@@ -492,9 +508,15 @@ def ndl_pack(site, version, commit, script):
     d = site / "packs" / pid
     d.mkdir(parents=True, exist_ok=True)
     own_dir, own = own_pack(site)
-    shutil.copyfile(own_dir / "pipeline.json", d / "pipeline.json")
+    # pipeline.json kept once per version
+    pj_src = own_dir / "pipeline.json"
+    pj_dst = site / "pipeline" / "v4" / "pipeline.json"
+    pj_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not pj_dst.exists() or sha256(pj_dst) != sha256(pj_src):
+        shutil.copy2(pj_src, pj_dst)
     (d / "recogniser_chars.json").write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
-    files = {name: {"sha256": sha256(d / name), "bytes": (d / name).stat().st_size} for name in ("pipeline.json", "recogniser_chars.json")}
+    files = {"pipeline.json": {"sha256": sha256(pj_dst), "bytes": pj_dst.stat().st_size, "fetch": "../../pipeline/v4/pipeline.json"},
+             "recogniser_chars.json": {"sha256": sha256(d / "recogniser_chars.json"), "bytes": (d / "recogniser_chars.json").stat().st_size}}
     name = f"NDL古典籍OCR-Lite {version}"
 
     def source(k):
@@ -541,25 +563,37 @@ def segmenter_pack(site, base, model, pid, order, page_height=None):
         raise SystemExit(f"[adapt] {d} exists: a pack is never replaced under its own name")
     d.mkdir(parents=True)
     for f in src.iterdir():
-        if f.name not in ("manifest.json", m["models"]["segmenter"]["file"]):
+        if f.name not in ("manifest.json", m["models"]["segmenter"]["file"], "pipeline.json", "recogniser_chars.json"):
             shutil.copyfile(f, d / f.name)
     ck = torch.load(model, map_location="cpu")
     net = tseg.UNet(**ck.get("arch", {}))
     net.load_state_dict(ck["model"])
     net = net.float().eval()
     h = int(ck.get("img_h") or 640)
-    diff = export(net, torch.rand(1, 1, h, 1024), str(d / "segmenter.onnx"), {"x": {0: "n", 3: "w"}, "y": {0: "n", 3: "w"}})
+    # segmenter kept once per run
+    seg_run = Path(model).parent.name
+    seg_dst = site / "segmenter" / seg_run / "segmenter.onnx"
+    seg_dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_seg = d / "segmenter.onnx"
+    diff = export(net, torch.rand(1, 1, h, 1024), str(tmp_seg), {"x": {0: "n", 3: "w"}, "y": {0: "n", 3: "w"}})
     if diff > 1e-3:
         raise SystemExit(f"[adapt] the segmenter's ONNX differs from PyTorch by {diff}")
-    pj = json.loads((d / "pipeline.json").read_text(encoding="utf-8"))
+    if not seg_dst.exists() or sha256(seg_dst) != sha256(tmp_seg):
+        shutil.copy2(tmp_seg, seg_dst)
+    tmp_seg.unlink(missing_ok=True)
+    pj = json.loads((d / "pipeline.json").read_text(encoding="utf-8")) if (d / "pipeline.json").exists() else json.loads((src / "pipeline.json").read_text(encoding="utf-8"))
     pj["segmenter"]["img_h"] = h
-    (d / "pipeline.json").write_text(json.dumps(pj, ensure_ascii=False, indent=2), encoding="utf-8")
+    pj_dst = site / "pipeline" / f"v{m['pipeline_version']}" / "pipeline.json"
+    pj_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not pj_dst.exists() or sha256(pj_dst) != sha256(d / "pipeline.json") if (d / "pipeline.json").exists() else True:
+        (d / "pipeline.json").write_text(json.dumps(pj, ensure_ascii=False, indent=2), encoding="utf-8")
+        shutil.copy2(d / "pipeline.json", pj_dst)
     sets = pagegt.pages(ck.get("script") or "la-Latn")
     learned = sorted({ms.split("/")[0] for ms, *_ in sets["train"]})
     datasets = [{"id": k, "title": pagegt.DATASETS[k]["title"], "url": "https://github.com/" + pagegt.DATASETS[k]["repo"], "licence": pagegt.DATASETS[k]["licence"]} for k in learned]
-    seg = {"file": "segmenter.onnx", "sha256": sha256(d / "segmenter.onnx"), "bytes": (d / "segmenter.onnx").stat().st_size,
+    seg = {"file": "segmenter.onnx", "sha256": sha256(seg_dst), "bytes": seg_dst.stat().st_size,
            "source": str(Path(model).relative_to(ROOT)) if Path(model).is_absolute() else str(model), "max_diff_from_pytorch": diff,
-           "licence": "CC BY-NC-SA 4.0", "run": Path(model).parent.name, "order": order,
+           "licence": "CC BY-NC-SA 4.0", "run": seg_run, "order": order, "fetch": f"../../segmenter/{seg_run}/segmenter.onnx",
            "input": {"name": "x", "dtype": "float32", "shape": [1, 1, h, "w"],
                      "meaning": f"the page in grey, ink high (1 - grey/255), scaled to height {h}, padded with 0 to a width that is a multiple of {pj['segmenter']['pad_to']}"},
            "output": {"name": "y", "dtype": "float32", "shape": [1, 3, h, "w"], "meaning": "channel 0: baseline logit; 1 and 2: distance up and down from the baseline, divided by " + str(pj["segmenter"]["norm"])},
@@ -573,7 +607,20 @@ def segmenter_pack(site, base, model, pid, order, page_height=None):
     if order == "xycut":
         m["pipeline_version"] = 5
         m["needs"]["pipeline_version"] = 5
-    m["files"] = {n: {"sha256": sha256(d / n), "bytes": (d / n).stat().st_size} for n in m["files"]}
+    # pipeline.json kept once per version
+    m["files"] = {"pipeline.json": {"sha256": sha256(pj_dst), "bytes": pj_dst.stat().st_size, "fetch": f"../../pipeline/v{m['pipeline_version']}/pipeline.json"},
+                  "recogniser_chars.json": {"sha256": sha256(src / "recogniser_chars.json"), "bytes": (src / "recogniser_chars.json").stat().st_size}}
+    # recogniser_chars.json kept once per recogniser run
+    rec_run = m["models"]["recogniser"].get("source", "")
+    rec_script = m.get("script", "sa-Deva")
+    rec_script_code = rec_script.split("-")[1] if "-" in rec_script else "Deva"
+    rec_script_dir = SCRIPT_DIR if False else {"Deva": "devanagari", "Shrd": "sharada", "Latn": "latin"}.get(rec_script_code, rec_script_code.lower())
+    rec_run_name = Path(rec_run).parent.name if rec_run else "unknown"
+    chars_dst = site / "recogniser" / rec_script_dir / rec_run_name / "recogniser_chars.json"
+    chars_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not chars_dst.exists() or sha256(chars_dst) != sha256(src / "recogniser_chars.json"):
+        shutil.copy2(src / "recogniser_chars.json", chars_dst)
+    m["files"]["recogniser_chars.json"] = {"sha256": sha256(chars_dst), "bytes": chars_dst.stat().st_size, "fetch": f"../../recogniser/{rec_script_dir}/{rec_run_name}/recogniser_chars.json"}
     m["licence"] = f"segmenter CC BY-NC-SA 4.0 (Manuscribe's, trained on {', '.join(x['title'] for x in datasets)}); recogniser " + m["models"]["recogniser"]["licence"] + f" ({m['models']['recogniser'].get('run')})"
     (d / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
     return d, m

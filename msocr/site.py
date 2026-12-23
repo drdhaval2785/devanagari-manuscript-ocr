@@ -38,6 +38,8 @@ MANUSCRIBE = Path(os.environ.get("MANUSCRIBE", "/Users/Shared/drdhaval2785/edit_
 LICENCE = "CC BY-SA 4.0"      # the licence of packs made before 2026-11-27, which state none per model
 VARIANTS = {"webgpu": ("ort.webgpu.bundle.min.mjs", "ort-wasm-simd-threaded.asyncify.wasm"),
             "wasm": ("ort.wasm.bundle.min.mjs", "ort-wasm-simd-threaded.wasm")}
+# Script codes (BCP 47 part after the dash) -> human-readable folder names under recogniser/
+SCRIPT_DIR = {"Deva": "devanagari", "Shrd": "sharada", "Latn": "latin"}
 
 
 def sha256(path):
@@ -50,6 +52,17 @@ def sha256(path):
 
 def _entry(path):
     return {"sha256": sha256(path), "bytes": os.path.getsize(path)}
+
+
+def _copy_shared(src, dst, expected_sha):
+    """Copy src to a shared folder dst only if not already there with the same checksum."""
+    actual = sha256(src)
+    if actual != expected_sha:
+        raise SystemExit(f"{src}: not the file its manifest names")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists() or sha256(dst) != actual:
+        shutil.copy2(src, dst)
+    return actual
 
 
 # ---------------------------------------------------------------- what each model learned from
@@ -288,24 +301,95 @@ def _card_md(m):
 def add_pack(pack_dir, site):
     pack_dir = Path(pack_dir)
     m = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+    # Verify all local files before anything is moved
     for k, mod in m["models"].items():
-        if sha256(pack_dir / mod["file"]) != mod["sha256"]:
-            raise SystemExit(f"{pack_dir / mod['file']}: not the file its manifest names")
+        if not mod.get("fetch"):
+            if sha256(pack_dir / mod["file"]) != mod["sha256"]:
+                raise SystemExit(f"{pack_dir / mod['file']}: not the file its manifest names")
     for name, h in m["files"].items():
-        if sha256(pack_dir / name) != (h if isinstance(h, str) else h["sha256"]):
-            raise SystemExit(f"{pack_dir / name}: not the file its manifest names")
+        expected = h if isinstance(h, str) else h["sha256"]
+        if not (isinstance(h, dict) and h.get("fetch")):
+            if sha256(pack_dir / name) != expected:
+                raise SystemExit(f"{pack_dir / name}: not the file its manifest names")
     for c in (m.get("lm") or {}).get("components", []):
-        if sha256(pack_dir / c["file"]) != c["sha256"]:
-            raise SystemExit(f"{pack_dir / c['file']}: not the file its manifest names")
+        if not c.get("fetch"):
+            if sha256(pack_dir / c["file"]) != c["sha256"]:
+                raise SystemExit(f"{pack_dir / c['file']}: not the file its manifest names")
+    # Normalise every files entry to a dict {sha256, bytes, fetch?}
+    for name in list(m["files"].keys()):
+        entry = m["files"][name]
+        if isinstance(entry, str):
+            m["files"][name] = {"sha256": entry, "bytes": (pack_dir / name).stat().st_size}
     out = site / "packs" / m["pack"]
     out.mkdir(parents=True, exist_ok=True)
-    for mod in m["models"].values():
-        shutil.copy2(pack_dir / mod["file"], out / mod["file"])
-    for name in m["files"]:
-        shutil.copy2(pack_dir / name, out / name)
+    # --- route each model to a shared folder, adding a fetch path ---
+    for k, mod in m["models"].items():
+        if mod.get("fetch"):
+            continue          # external URL or cross-pack reference: leave as-is
+        src = pack_dir / mod["file"]
+        sha = mod["sha256"]
+        if k == "segmenter":
+            run = Path(mod["source"]).parent.name
+            dst = site / "segmenter" / run / mod["file"]
+            _copy_shared(src, dst, sha)
+            mod["fetch"] = f"../../segmenter/{run}/{mod['file']}"
+        elif k == "recogniser":
+            script = m.get("script", "sa-Deva")
+            script_code = script.split("-")[1] if "-" in script else "Deva"
+            script_dir = SCRIPT_DIR.get(script_code, script_code.lower())
+            run = Path(mod["source"]).parent.name
+            dst_rec = site / "recogniser" / script_dir / run / mod["file"]
+            _copy_shared(src, dst_rec, sha)
+            mod["fetch"] = f"../../recogniser/{script_dir}/{run}/{mod['file']}"
+            # the recogniser's characters go to the same folder
+            chars_name = mod.get("chars", "recogniser_chars.json")
+            chars_src = pack_dir / chars_name
+            if chars_src.exists():
+                chars_sha = sha256(chars_src)
+                dst_chars = site / "recogniser" / script_dir / run / chars_name
+                _copy_shared(chars_src, dst_chars, chars_sha)
+                entry = m["files"].get(chars_name)
+                if entry is None:
+                    m["files"][chars_name] = {"sha256": chars_sha, "bytes": chars_src.stat().st_size,
+                                              "fetch": f"../../recogniser/{script_dir}/{run}/{chars_name}"}
+                else:
+                    entry["fetch"] = f"../../recogniser/{script_dir}/{run}/{chars_name}"
+        elif k == "spacer":
+            run = Path(mod["source"]).parent.name
+            dst = site / "spacer" / run / mod["file"]
+            _copy_shared(src, dst, sha)
+            mod["fetch"] = f"../../spacer/{run}/{mod['file']}"
+    # --- route parameter files to shared folders ---
+    for name in list(m["files"].keys()):
+        entry = m["files"][name]
+        if entry.get("fetch"):
+            continue          # already has a fetch path
+        src = pack_dir / name
+        sha = entry["sha256"]
+        if name == "pipeline.json":
+            pv = m["pipeline_version"]
+            dst = site / "pipeline" / f"v{pv}" / name
+            _copy_shared(src, dst, sha)
+            m["files"][name] = {"sha256": sha, "bytes": src.stat().st_size,
+                                "fetch": f"../../pipeline/v{pv}/{name}"}
+        elif name == "spacer.json":
+            run = Path(m["models"]["spacer"]["source"]).parent.name if "spacer" in m["models"] else "full_e10_s1"
+            dst = site / "spacer" / run / name
+            _copy_shared(src, dst, sha)
+            m["files"][name] = {"sha256": sha, "bytes": src.stat().st_size,
+                                "fetch": f"../../spacer/{run}/{name}"}
+        # recogniser_chars.json is routed above with the recogniser
+    # --- route language-model components to a shared folder ---
     for c in (m.get("lm") or {}).get("components", []):
-        shutil.copy2(pack_dir / c["file"], out / c["file"])
-    m["files"] = {name: _entry(out / name) for name in m["files"]}
+        if c.get("fetch"):
+            continue
+        src = pack_dir / c["file"]
+        sha = c["sha256"]
+        lm_build = Path(m["lm"]["source"]).name if m.get("lm") and m["lm"].get("source") else "lm"
+        dst = site / "language_model" / "sanskrit" / f"lm-{lm_build}" / c["file"]
+        _copy_shared(src, dst, sha)
+        c["fetch"] = f"../../language_model/sanskrit/lm-{lm_build}/{c['file']}"
+    # --- complete the manifest: no model or data files are copied to the pack folder ---
     m["needs"] = {"runtime": f"onnxruntime-web-{RUNTIME_VERSION}", "pipeline_version": m["pipeline_version"], "spacer_version": m["spacer_version"]}
     cards = _cards(m)
     for k in cards:
@@ -313,7 +397,7 @@ def add_pack(pack_dir, site):
     m["page_height"] = cards["segmenter"]["page_height"]
     m["software"] = {NAME: __version__, "repository": REPOSITORY}
     from .contributions import MODELS_SCRIPT
-    m["script"] = m.get("script", MODELS_SCRIPT)          # the language and script its models read (BCP 47): Manuscribe asks before reading another's
+    m["script"] = m.get("script", MODELS_SCRIPT)
     (out / "MODEL_CARD.md").write_text(_card_md(m), encoding="utf-8")
     (out / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
     return m
@@ -401,8 +485,18 @@ read and the runtime the browser needs, checks every file's SHA-256 against the 
 browser; recognition then runs on the device, offline, and nothing is sent anywhere.
 
 - `index.json`: the packs and runtimes on this site.
-- `packs/<pack>/`: a pack, its `manifest.json` (every file's checksum, the inputs and outputs of each network, what
-  each model learned from) and `MODEL_CARD.md`.
+- `packs/<pack>/`: a pack's `manifest.json` (every file's checksum, the inputs and outputs of each network, what
+  each model learned from) and `MODEL_CARD.md`. Packs no longer bundle model files themselves: each manifest uses
+  `fetch` to point at the shared component folders below, so changing only the segmenter or only the recogniser does
+  not require duplicating the other parts.
+- `segmenter/`: shared segmenter models, one folder per run (`tseg1`, `tseg2`, `printseg1`, `tseg-latn1`…).
+- `recogniser/`: shared recogniser models, organised by script (`devanagari/`, `sharada/`) and then by run
+  (`ft4`, `pool2`, `sharada3`, `sharada8`…). Each run folder holds `recogniser.onnx` and `recogniser_chars.json`.
+  `recogniser/adapted/` holds recognisers from adapted (third-party) packs.
+- `language_model/`: shared language-model components. `language_model/sanskrit/<run>/` holds `lexica.bin.gz` and
+  `own.bin.gz` for each LM build.
+- `spacer/`: shared word-spacer models. `spacer/full_e10_s1/` holds `spacer.onnx` and `spacer.json`.
+- `pipeline/`: shared pipeline parameters, one folder per version (`v1`, `v2`, `v2-print`, `v6`, `v6-xberg`).
 - `runtime/onnxruntime-web-<version>/`: ONNX Runtime Web's files as published on npm, unchanged (MIT licence).
 - `contribute.json`: where Manuscribe sends corrected lines that their editors agree to contribute for training (an
   issue in the inbox repository it names), and the public key it seals them to, so that only the maintainer can open
@@ -420,6 +514,31 @@ makers and where it was published. A model already published in a form the brows
 manifest's `fetch` gives the address Manuscribe fetches it from (the makers' own, at a fixed version), and its checksum,
 which Manuscribe checks as for any file of a pack. `index.json` gives each pack's language and script, and
 `latest_by_script` the newest of each.
+
+## How packs reference shared files
+
+Each pack's `manifest.json` names its models and files with a `fetch` field giving the path to the shared copy,
+relative to the pack's folder. For example, `packs/pack-20261126-p2-s1/manifest.json` has:
+
+```json
+"segmenter": { "fetch": "../../segmenter/tseg1/segmenter.onnx", … }
+"recogniser": { "fetch": "../../recogniser/devanagari/pool2/recogniser.onnx", … }
+"spacer": { "fetch": "../../spacer/full_e10_s1/spacer.onnx", … }
+```
+
+and its `files` section:
+
+```json
+"pipeline.json": { "fetch": "../../pipeline/v2/pipeline.json", … }
+```
+
+Manuscribe fetches each file from its `fetch` address (or from the pack's folder where there is no `fetch`), checks
+its SHA-256 against the manifest, and keeps it in the browser. A file already kept with the same checksum from
+another pack is not fetched again: a new pack whose segmenter, spacer and runtime are those of the last fetches only
+fetches what changed.
+
+Older published packs remain in `packs/<pack>/` exactly as they were: their `index.json` entries, manifests and
+files continue to work unchanged. New packs are built against the shared folders.
 
 Licences: the models' weights as LICENSE.md and each pack's manifest say (from 27 November 2026 the segmenter, the
 recogniser and the language model CC BY-NC-SA 4.0, the word spacer CC BY-SA 4.0; earlier packs CC BY-SA 4.0 throughout;
@@ -458,7 +577,7 @@ parameter files beside them) are licensed per model; each pack's `manifest.json`
   converted from kraken to ONNX, so that a work made from it is shared alike; its segmenter is the Latin pack's.
   adapted-ppocrv6-small-… (Arabic, Hebrew, Syriac, Church Slavonic, Georgian, Classical Armenian, Geʽez, Malayalam):
   PP-OCRv6 (small) for kraken by Benjamin Kiessling (ALMAnaCH, Inria Paris; Apache-2.0,
-  https://doi.org/10.5281/zenodo.21788405), converted from kraken to ONNX and kept once, in `shared/ppocrv6-small/`,
+  https://doi.org/10.5281/zenodo.21788405), converted from kraken to ONNX and kept once, in `recogniser/adapted/ppocrv6-small/`,
   for every pack that reads with it; their segmenter is the Latin pack's, fetched from its folder.
   adapted-ppocrv6-ethiopic-medium: Teodor Bors's fine-tune of PP-OCRv6 (medium) for Geʽez manuscripts (Apache-2.0,
   https://doi.org/10.5281/zenodo.22757232). adapted-sinai-samaritan-v4: a kraken recogniser for Samaritan Pentateuch
