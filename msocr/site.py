@@ -324,10 +324,34 @@ def add_pack(pack_dir, site):
     out.mkdir(parents=True, exist_ok=True)
     # --- route each model to a shared folder, adding a fetch path ---
     for k, mod in m["models"].items():
-        if mod.get("fetch"):
-            continue          # external URL or cross-pack reference: leave as-is
-        src = pack_dir / mod["file"]
-        sha = mod["sha256"]
+        fetch = mod.get("fetch")
+        if fetch and "://" in fetch:
+            continue          # external URL: leave as-is
+        if fetch and fetch.startswith("../") and not fetch.startswith("../../"):
+            # old cross-pack reference like "../adapted-catmus-medieval-1.6.0-latn1/segmenter.onnx":
+            # resolve to the shared folder, since the old pack folder no longer holds the file
+            target = os.path.normpath(os.path.join(pack_dir, fetch))
+            sha = mod["sha256"]
+            if k == "segmenter":
+                run = Path(mod["source"]).parent.name
+                dst = site / "segmenter" / run / mod["file"]
+                _copy_shared(target, dst, sha)
+                mod["fetch"] = f"../../segmenter/{run}/{mod['file']}"
+            elif k == "recogniser":
+                script = m.get("script", "sa-Deva")
+                script_code = script.split("-")[1] if "-" in script else "Deva"
+                script_dir = SCRIPT_DIR.get(script_code, script_code.lower())
+                run = Path(mod["source"]).parent.name
+                dst = site / "recogniser" / script_dir / run / mod["file"]
+                _copy_shared(target, dst, sha)
+                mod["fetch"] = f"../../recogniser/{script_dir}/{run}/{mod['file']}"
+            # spacer and LM don't have cross-pack fetch paths
+            continue          # cross-pack reference resolved: move to the next model
+        elif fetch:
+            continue          # already has a relative ../../ fetch: leave as-is
+        else:
+            src = pack_dir / mod["file"]
+            sha = mod["sha256"]
         if k == "segmenter":
             run = Path(mod["source"]).parent.name
             dst = site / "segmenter" / run / mod["file"]
