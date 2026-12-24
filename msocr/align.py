@@ -809,10 +809,26 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
                 note += "; " + edge_note
         keep = manual.get(image)
         if keep is not None:
-            if not isinstance(keep, int) or not 1 <= keep <= min(len(rows), len(gt_lines)):
-                raise ValueError(f"manual_align.json: {ms_id} {image}: keep {keep!r} not in 1..{min(len(rows), len(gt_lines))}")
-            print(f"  manual {image}: kept {keep} of {len(rows)} rows / {len(gt_lines)} transcribed lines")
-            rows, gt_lines = rows[:keep], gt_lines[:keep]
+            if isinstance(keep, int):
+                if not 1 <= keep <= min(len(rows), len(gt_lines)):
+                    raise ValueError(f"manual_align.json: {ms_id} {image}: keep {keep!r} not in 1..{min(len(rows), len(gt_lines))}")
+                print(f"  manual {image}: kept {keep} of {len(rows)} rows / {len(gt_lines)} transcribed lines")
+                rows, gt_lines = rows[:keep], gt_lines[:keep]
+            elif isinstance(keep, list) and len(keep) == 2:
+                tseg_idx, gt_idx = keep
+                tseg_idx = [i - 1 for i in tseg_idx]   # 1-indexed -> 0-indexed
+                gt_idx = [i - 1 for i in gt_idx]
+                if len(tseg_idx) != len(gt_idx):
+                    raise ValueError(f"manual_align.json: {ms_id} {image}: tseg and gt index lists differ in length ({len(tseg_idx)} vs {len(gt_idx)})")
+                if any(i < 0 or i >= len(rows) for i in tseg_idx):
+                    raise ValueError(f"manual_align.json: {ms_id} {image}: tseg index out of range for {len(rows)} rows")
+                if any(i < 0 or i >= len(gt_lines) for i in gt_idx):
+                    raise ValueError(f"manual_align.json: {ms_id} {image}: gt index out of range for {len(gt_lines)} lines")
+                rows = [rows[i] for i in tseg_idx]
+                gt_lines = [gt_lines[i] for i in gt_idx]
+                print(f"  manual {image}: paired {len(tseg_idx)} rows/lines via explicit index mapping")
+            else:
+                raise ValueError(f"manual_align.json: {ms_id} {image}: keep must be an int or [tseg_indices, gt_indices], got {keep!r}")
         else:
             if len(rows) != len(gt_lines):
                 rejected.append((image, f"found {len(rows)} rows, transcription has {len(gt_lines)} ({note})"))

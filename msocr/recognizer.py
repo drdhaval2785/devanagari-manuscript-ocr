@@ -853,7 +853,7 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
 
 
 def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
-         contributions=True, seg="seg", scratch=False):
+         contributions=True, seg="seg", scratch=False, exact_quota=False):
     """Train on every manuscript that has training text, all at once: continue `base`, or start
     from `scratch` (random weights).
 
@@ -900,8 +900,13 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
     if not any(f[3] for f in training):
         print("  no manuscript trained on has lines to score it on")
         return None
-    quota = max(1, per_pass // len(training))
-    quotas = {f[0]: min(quota, CONTRIB_REPEAT * len(f[2])) if f[1] == "contributed" else quota for f in training}
+    if exact_quota:
+        quotas = {f[0]: len(f[2]) for f in training}
+        total_per_pass = sum(quotas.values())
+    else:
+        quota = max(1, per_pass // len(training))
+        quotas = {f[0]: min(quota, CONTRIB_REPEAT * len(f[2])) if f[1] == "contributed" else quota for f in training}
+        total_per_pass = sum(quotas.values())
     texts = [s[1] for f in sources for s in f[2] + f[3]]
     if scratch:
         chars = sorted(set("".join(texts)))
@@ -935,7 +940,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
               f"(data release{'s' if len({p['release'] for p in packages}) > 1 else ''} {', '.join(sorted({p['release'] or '-' for p in packages}))})")
     elif contributions:
         print("  contributed      : none usable (python -m msocr.contributions sync, then quality)")
-    print(f"  lines per pass   : {sum(quotas.values()):,} ({quota} from each manuscript, a contributed one at most {CONTRIB_REPEAT} draws of each of its lines)")
+    print(f"  lines per pass   : {total_per_pass:,} ({'exact per-manuscript count' if exact_quota else str(quota)} from each manuscript, a contributed one at most {CONTRIB_REPEAT} draws of each of its lines)")
     if scratch:
         print(f"  alphabet         : {len(chars)} characters, from every training and scored line; the model starts blank (random)")
         print(f"  warm-up          : pieces (stage 1) until mean CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes, then whole lines")
@@ -1103,10 +1108,12 @@ if __name__ == "__main__":
     ap.add_argument("--no-augment", action="store_true")
     ap.add_argument("--no-contributions", action="store_true", help="pool: leave out the lines contributed from Manuscribe")
     ap.add_argument("--seg", default="seg", help="train/test: lines from Kraken's segmentation (seg) or the U-Net's (seg_torch)")
+    ap.add_argument("--exact-quota", action="store_true", help="pool: each manuscript uses exactly its training line count once per pass")
     a = ap.parse_args()
     if a.command == "pool":
         pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
-             threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch)
+             threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch,
+             exact_quota=a.exact_quota)
         raise SystemExit
     if a.command == "pretrain":
         pretrain(run=a.run, max_passes=a.max_passes, lrate=a.lrate or 1e-3, threads=a.threads, seed=a.seed, base=a.pretrain_base)
