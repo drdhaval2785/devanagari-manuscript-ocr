@@ -35,6 +35,7 @@ Python ones need `PYTHONPATH=.`. None of them writes to `data/<ms>/seg/` or to a
 | `fixtures/render_synthetic.js`, `fixtures/synthetic_page_1.png` | The public synthetic page for the stage fixtures (`python -m msocr.fixtures --synthetic`): printed Devanagari without word spaces, shaped by Chrome |
 | `js_sweep/sweep.py`, `js_sweep/server.js` | The JavaScript row and block finders (Manuscribe's `app/js/recogrows.js`) against the reference on every segmented text page: 2026-11-24, 3,497 pages (Kraken's lines) and 71 (the U-Net's), all exact. Run before every release and after any change to `align.py`, `blocks.py` or `recogrows.js` (about 25 min; results in `data/benchmarks/js_sweep/`) |
 | `experiments/align_commentary_v7c.py` | A version of `msocr/align.py` with the stem/pen/density commentary rule (2026-11-24); set aside because it changed 7 of 155 pages the review had passed. Kept for its `_hand` (row-own ink threshold that counts red ink, smooth stem length) |
+| `worst_lines.py` | Generates the worst-lines report on sharada11 (lines with CER >= 15%, matched against gt_lines.jsonl by pagediff-style DP alignment; HTML at logs/sharada11_worst_lines_smart_gt.html, sorted by CER and by % bad lines per page), then runs pagediff for every offending page, writing data/<ms>/pagediff/*.html |
 
 `../backups/code/` keeps earlier versions of the pipeline's code, from before the project was under version control.
 
