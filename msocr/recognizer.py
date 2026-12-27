@@ -316,7 +316,8 @@ class _Tee:
 
 
 def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, batch_lines=8,
-          threads=6, limit=None, seed=0, augment_on=True, min_gain=0.1, seg="seg"):
+          threads=6, limit=None, seed=0, augment_on=True, min_gain=0.1, seg="seg", base=None,
+          lr_halve=True, lr_every=3):
     d = ms_dir(ms_id)
     run_dir = d / "models" / run
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -325,16 +326,27 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
     torch.set_num_threads(threads)
     rng = random.Random(seed)
 
-    print(f"\n[train] run '{run}' on {ms_id}   ({time.strftime('%Y-%m-%d %H:%M')})")
+    print(f"\n[train] run '{run}' on {ms_id}" + (f", starting from {base}" if base else "") + f"   ({time.strftime('%Y-%m-%d %H:%M')})")
     build_cache(ms_id, seg=seg)
     print(f"  lines            : {'from Kraken segmentation, cut by Kraken (lines/)' if seg == 'seg' else f'from {seg}, cut by our own cutter as predict and Manuscribe cut them (lines_{seg}/)'}")
     t = time.time()
     train_lines, val_lines = load_split(ms_id, "train", limit, seg), load_split(ms_id, "val", limit and max(40, limit // 8), seg)
-    chars = sorted(set("".join(s[1] for s in train_lines)))
-    known = set(chars)
-    c2i = {c: i + 1 for i, c in enumerate(chars)}
-    unseen = sorted(set("".join(s[1] for s in val_lines)) - known)
-    net = Recognizer(len(chars) + 1)
+    if base:
+        net, chars, ck = load_model(base)
+        stage = "lines"
+        chars, added = _extend_alphabet(net, chars, [s[1] for s in train_lines] + [s[1] for s in val_lines])
+        known = set(chars)
+        c2i = {c: i + 1 for i, c in enumerate(chars)}
+        unseen = sorted(set("".join(s[1] for s in val_lines)) - known)
+        print(f"  base model       : {base} (pass {ck.get('pass', '?')}, val CER {ck.get('val_cer', float('nan')):.2f}%)")
+        print(f"  new characters   : {' '.join(added) if added else 'none'}")
+    else:
+        chars = sorted(set("".join(s[1] for s in train_lines)))
+        known = set(chars)
+        c2i = {c: i + 1 for i, c in enumerate(chars)}
+        unseen = sorted(set("".join(s[1] for s in val_lines)) - known)
+        net = Recognizer(len(chars) + 1)
+        stage = "pieces"
     opt = torch.optim.AdamW(net.parameters(), lrate, weight_decay=1e-4)
     ctc = nn.CTCLoss(zero_infinity=True)
     n_chars = sum(len(s[1]) for s in train_lines)
@@ -342,18 +354,30 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
     print(f"  training lines   : {len(train_lines):,} ({n_chars:,} characters), loaded in {time.time() - t:.0f}s")
     print(f"  validation lines : {len(val_lines):,} (whole lines from pages never trained on)")
     print(f"  alphabet         : {len(chars)} distinct characters" + (f"; in validation only: {' '.join(unseen)}" if unseen else ""))
-    print(f"  model            : {sum(p.numel() for p in net.parameters()) / 1e6:.1f} million weights, starts blank (random)")
+    print(f"  model            : {sum(p.numel() for p in net.parameters()) / 1e6:.1f} million weights" + (", starts from base" if base else ", starts blank (random)"))
     print(f"  line image       : {HEIGHT}px high, typically {int(np.median([s[0].shape[1] for s in train_lines]))}px wide "
           f"-> {int(np.median([s[0].shape[1] for s in train_lines])) // STRIDE} output columns for ~{n_chars // len(train_lines)} characters")
-    print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes; then stage 2 (whole lines)")
+    if stage == "pieces":
+        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes; then stage 2 (whole lines)")
+    else:
+        print("  training whole lines directly (base already trained)")
     print(f"  stops when CER has not improved by at least {min_gain} for {lag} passes in stage 2, or after {max_passes} passes")
     print(f"  augmentation     : {'on (each pass sees slightly altered copies of the line images)' if augment_on else 'off'}")
-    print(f"  learning rate {lrate}, halved after 3 passes without improvement\n")
+    print(f"  learning rate {lrate}" + (f", halved after {lr_every} passes without improvement" if lr_halve else " (kept fixed)") + "\n")
     print("  pass | stage  | loss/char | val CER % | change  | best CER % (pass) | min  | verdict")
     print("  -----+--------+-----------+-----------+---------+-------------------+------+---------------------------")
 
-    history, stage, best, best_ep, flat, t_start = [], "pieces", None, 0, 0, time.time()
+    history, best, best_ep, flat, t_start = [], None, 0, 0, time.time()
     mark = None          # the CER a pass must beat by min_gain to count as real progress
+    if base:
+        init_cer, _ = evaluate(net, val_lines, chars)
+        best, best_ep = init_cer, 0
+        state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": 0, "val_cer": init_cer, "lines": seg, "base": str(base)}
+        torch.save(state, run_dir / "best.pt")
+        torch.save(state, run_dir / "last.pt")
+        print(f"     0 | init   |         - | {init_cer:9.2f} |    -    | {best:9.2f} (  0)   |  0.0 | base model before training")
+        history.append({"pass": 0, "stage": "init", "loss_per_char": "", "val_cer": round(init_cer, 3), "best_cer": round(best, 3),
+                        "minutes": 0.0, "total_minutes": 0.0, "lr": lrate, "verdict": "base model before training"})
     for ep in range(1, max_passes + 1):
         t_ep = time.time()
         samples = make_pieces(train_lines, rng) if stage == "pieces" else train_lines
@@ -399,7 +423,7 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
             verdict = f"no real gain for {flat} pass(es)" + (" (new best, but by under %.1f)" % min_gain if improved else "")
         else:
             verdict = f"flat: no real gain for {flat} passes (stops at {lag})"
-        if flat and flat % 3 == 0:
+        if lr_halve and flat and flat % lr_every == 0:
             for g in opt.param_groups:
                 g["lr"] *= 0.5
             note += f"  -> learning rate halved to {opt.param_groups[0]['lr']:.1e}"
