@@ -128,6 +128,13 @@ MANUSCRIPTS["AS_006"] = {
     "commentary": "midf",
     "tei": TRAINING / "midf" / "AS_006.xml",
 }
+MANUSCRIPTS["AS_007"] = {
+    "images": TRAINING / "midf" / "AS_007" / "raw",
+    "image_name": _image_name_as_folio,
+    "text": "midf",
+    "commentary": "midf",
+    "tei": TRAINING / "midf" / "AS_007.xml",
+}
 def _image_name_sk201(num):
     """SK_201's pages are numbered 7-95 directly: page N -> pgNN.jpg"""
     return f"pg{int(num):02d}.jpg"
