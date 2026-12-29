@@ -462,8 +462,19 @@ def write_index(site):
     for mf in sorted((site / "packs").glob("*/manifest.json")):
         m = json.loads(mf.read_text(encoding="utf-8"))
         model_bytes = [mod["bytes"] for mod in m["models"].values()]
-        file_vals = m["files"].values()
-        file_bytes = [h["bytes"] for h in file_vals] if file_vals and isinstance(next(iter(file_vals)), dict) else []
+        pack_dir = site / "packs" / m["pack"]
+
+        def fbytes(h):
+            if isinstance(h, str):
+                return (pack_dir / h).stat().st_size
+            if "bytes" in h:
+                return h["bytes"]
+            f = h.get("fetch")
+            if f and (pack_dir / f).exists():
+                return (pack_dir / f).stat().st_size
+            return 0
+
+        file_bytes = [fbytes(h) for h in m["files"].values()]
         files = model_bytes + file_bytes
         # "script": the language and script the pack reads (BCP 47), so that Manuscribe lists the packs for the
         # manuscripts it is asked about without reading every manifest; "origin": Manuscribe's own models, or an

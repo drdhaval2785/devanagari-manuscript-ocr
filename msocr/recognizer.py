@@ -92,6 +92,11 @@ def build_cache(ms_id, verbose=True, seg="seg"):
     d = ms_dir(ms_id)
     for split in ("train", "val", "test"):
         out = d / "lines" / split
+        # If lines are already cut into PNG files (e.g., from prior builds), skip re-cutting.
+        if out.exists() and any(out.glob("*.png")):
+            if verbose:
+                print(f"[lines] {split}: already cut ({len(list(out.glob('*.png')))} line images)")
+            continue
         pages = (d / f"{split}.txt").read_text().split()
         if out.exists() and len(list(out.glob("*.png"))) > 0:
             if verbose:
@@ -121,10 +126,15 @@ def _build_cache_own(ms_id, seg, verbose=True):
     d = ms_dir(ms_id)
     for split in ("train", "val", "test"):
         out = lines_dir(ms_id, seg) / split
+        # If lines are already cut into PNG files (e.g., from prior builds), skip re-cutting.
+        if out.exists() and any(out.glob("*.png")):
+            if verbose:
+                print(f"[lines] {split}: already cut ({len(list(out.glob('*.png')))} line images, {seg}, own cutter)")
+            continue
         pages = (d / f"{split}_{seg}.txt").read_text().split()
         if out.exists() and len(list(out.glob("*.png"))) > 0:
             if verbose:
-                print(f"[lines] {split}: already cut ({len(list(out.glob('*.png')))} line images, {seg}, own cutter)")
+                print(f"[lines] {split}: already cut ({len(list(out.glob('*.png')))} line images)")
             continue
         out.mkdir(parents=True, exist_ok=True)
         n = 0
@@ -317,7 +327,7 @@ class _Tee:
 
 def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, batch_lines=8,
           threads=6, limit=None, seed=0, augment_on=True, min_gain=0.1, seg="seg", base=None,
-          lr_halve=True, lr_every=3):
+          lr_halve=True, lr_every=3, fixed_lr=False, pieces_max_passes=25):
     d = ms_dir(ms_id)
     run_dir = d / "models" / run
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -358,7 +368,7 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
     print(f"  line image       : {HEIGHT}px high, typically {int(np.median([s[0].shape[1] for s in train_lines]))}px wide "
           f"-> {int(np.median([s[0].shape[1] for s in train_lines])) // STRIDE} output columns for ~{n_chars // len(train_lines)} characters")
     if stage == "pieces":
-        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes; then stage 2 (whole lines)")
+        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {pieces_max_passes} passes; then stage 2 (whole lines)")
     else:
         print("  training whole lines directly (base already trained)")
     print(f"  stops when CER has not improved by at least {min_gain} for {lag} passes in stage 2, or after {max_passes} passes")
@@ -413,7 +423,7 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
         torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": cer, "lines": seg}, run_dir / "last.pt")
 
         note = ""
-        if stage == "pieces" and (cer < PIECES_UNTIL_CER or ep >= PIECES_MAX_PASSES):
+        if stage == "pieces" and (cer < PIECES_UNTIL_CER or ep >= pieces_max_passes):
             stage, flat, note = "lines", 0, "  -> switching to whole lines next pass"
         if prev is None:
             verdict = "first measurement"
@@ -423,7 +433,7 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
             verdict = f"no real gain for {flat} pass(es)" + (" (new best, but by under %.1f)" % min_gain if improved else "")
         else:
             verdict = f"flat: no real gain for {flat} passes (stops at {lag})"
-        if lr_halve and flat and flat % lr_every == 0:
+        if lr_halve and not fixed_lr and flat and flat % lr_every == 0:
             for g in opt.param_groups:
                 g["lr"] *= 0.5
             note += f"  -> learning rate halved to {opt.param_groups[0]['lr']:.1e}"
@@ -497,7 +507,7 @@ def pretrain(synth_dir="data/synth/sharada_v1/lines", run="synth1", max_passes=2
     print(f"  model            : {sum(p.numel() for p in net.parameters()) / 1e6:.1f} million weights"
           + (", starts from base" if base else ", starts blank (random)"))
     if stage == "pieces":
-        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes; then stage 2 (whole lines)\n")
+        print(f"  stage 1 (pieces) until validation CER < {PIECES_UNTIL_CER:.0f}% or {pieces_max_passes} passes; then stage 2 (whole lines)\n")
     else:
         print("  training whole lines directly (base already trained); stops after 8 flat passes or max passes\n")
     print("  pass | stage  | loss/char | val CER % | change  | best CER % (pass) | min  | verdict")
@@ -551,7 +561,7 @@ def pretrain(synth_dir="data/synth/sharada_v1/lines", run="synth1", max_passes=2
                     "lines": "synth", "base": str(base) if base else None}, run_dir / "last.pt")
 
         note = ""
-        if stage == "pieces" and (cer < PIECES_UNTIL_CER or ep >= PIECES_MAX_PASSES):
+        if stage == "pieces" and (cer < PIECES_UNTIL_CER or ep >= pieces_max_passes):
             stage, flat, note = "lines", 0, "  -> switching to whole lines next pass"
         if prev is None:
             verdict = "first measurement"
@@ -877,7 +887,7 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
 
 
 def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
-         contributions=True, seg="seg", scratch=False, exact_quota=False):
+         contributions=True, seg="seg", scratch=False, exact_quota=False, fixed_lr=False, pieces_max_passes=25):
     """Train on every manuscript that has training text, all at once: continue `base`, or start
     from `scratch` (random weights).
 
@@ -967,10 +977,13 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
     print(f"  lines per pass   : {total_per_pass:,} ({'exact per-manuscript count' if exact_quota else str(quota)} from each manuscript, a contributed one at most {CONTRIB_REPEAT} draws of each of its lines)")
     if scratch:
         print(f"  alphabet         : {len(chars)} characters, from every training and scored line; the model starts blank (random)")
-        print(f"  warm-up          : pieces (stage 1) until mean CER < {PIECES_UNTIL_CER:.0f}% or {PIECES_MAX_PASSES} passes, then whole lines")
+        print(f"  warm-up          : pieces (stage 1) until mean CER < {PIECES_UNTIL_CER:.0f}% or {pieces_max_passes} passes, then whole lines")
     else:
         print(f"  new characters   : {' '.join(added) if added else 'none'}")
-    print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
+    if fixed_lr:
+        print(f"  learning rate {lrate} fixed; stops after {lag} passes without gain or {passes} whole-line passes\n")
+    else:
+        print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
     print(f"  CER % per manuscript on pages never trained on; mean over the manuscripts trained on picks the best model, "
           f"own = the mean over the developer's own (a pass more than {OWN_GUARD} worse there than before cannot be best)")
     print(f"  pass | stage  | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
@@ -1022,7 +1035,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
     if scratch:
         # A blank model cannot align a ~140-character line by itself (chunks.py); short pieces bring
         # the mean validation CER under PIECES_UNTIL_CER first, exactly as `train` does on one hand.
-        for ep in range(1, PIECES_MAX_PASSES + 1):
+        for ep in range(1, pieces_max_passes + 1):
             t_ep = time.time()
             pieces = make_pieces(draw_lines(), rng)
             loss = _train_batches(net, pieces, c2i, opt, max(8, batch * 2), rng)
@@ -1054,7 +1067,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         else:
             flat += 1
             verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if best is not None and mean < best else f"no gain for {flat} pass(es)")
-            if flat % 3 == 0:
+            if not fixed_lr and flat % 3 == 0:
                 for g in opt.param_groups:
                     g["lr"] *= 0.5
                 verdict += f", learning rate now {opt.param_groups[0]['lr']:.1e}"
@@ -1126,6 +1139,8 @@ if __name__ == "__main__":
     ap.add_argument("--max-passes", type=int, default=80)
     ap.add_argument("--lag", type=int, default=8)
     ap.add_argument("--lrate", type=float, help="learning rate to start at (default: train 0.001, pool 0.0003)")
+    ap.add_argument("--fixed-lr", action="store_true", help="pool: keep the learning rate fixed instead of halving it after 3 passes without gain")
+    ap.add_argument("--pieces-max-passes", type=int, default=25, help="pool/train: max passes for pieces warm-up stage 1 (default: 25, set to 1 for immediate whole lines)")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--batch", type=int, default=8, help="pool: lines per training step")
     ap.add_argument("--limit", type=int, help="use only the first N training lines (quick trials)")
@@ -1137,7 +1152,7 @@ if __name__ == "__main__":
     if a.command == "pool":
         pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
              threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch,
-             exact_quota=a.exact_quota)
+             exact_quota=a.exact_quota, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes)
         raise SystemExit
     if a.command == "pretrain":
         pretrain(run=a.run, max_passes=a.max_passes, lrate=a.lrate or 1e-3, threads=a.threads, seed=a.seed, base=a.pretrain_base)
@@ -1145,7 +1160,7 @@ if __name__ == "__main__":
     if len(a.ms_id) != 1:
         ap.error(f"{a.command} takes exactly one manuscript")
     if a.command == "train":
-        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seed=a.seed, seg=a.seg)
+        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seed=a.seed, seg=a.seg, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes)
     elif a.command == "finetune":
         finetune(a.ms_id[0], a.base, a.run, a.passes, holdout=a.holdout, threads=a.threads, seed=a.seed, seg=a.seg)
     elif a.command == "recut":

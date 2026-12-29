@@ -159,6 +159,31 @@ MANUSCRIPTS["SK_202"] = {
     "text": "midf",
     "commentary": "midf",
 }
+# prachalita manuscripts: de novo OCR training data
+MANUSCRIPTS["PR_001"] = {
+    "images": TRAINING / "prachalita" / "PR_001",
+    "image_name": lambda num: f"p{int(num):04d}",
+    "text": "prachalita",
+    "commentary": "prachalita",
+}
+MANUSCRIPTS["PR_002"] = {
+    "images": TRAINING / "prachalita" / "PR_002",
+    "image_name": lambda num: f"MS B Vetala 6414-{int(num):04d}",
+    "text": "prachalita",
+    "commentary": "prachalita",
+}
+MANUSCRIPTS["PR_003"] = {
+    "images": TRAINING / "prachalita" / "PR_003",
+    "image_name": lambda num: f"Madhyama Svayambhupurana rashodgson23_pages-to-jpg-{int(num):04d}",
+    "text": "prachalita",
+    "commentary": "prachalita",
+}
+MANUSCRIPTS["PR_004"] = {
+    "images": TRAINING / "prachalita" / "PR_004",
+    "image_name": lambda num: f"Hitopadesa Berlin 01-{int(num):04d}",
+    "text": "prachalita",
+    "commentary": "prachalita",
+}
 # manuscripts with a transcription (used for training from the TEI): the editor's own git-tracked file, in the editions
 # folder beside the corpus (edit_manuscripts/<text>/<commentary>/transcriptions/), not the corpus's copy, which is an older
 # snapshot (2026-10-10). MSOCR_TEI_LDII_85885 names another file. After it changes: gt.extract, align (seg and

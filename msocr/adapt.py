@@ -361,12 +361,15 @@ def write_pack(site, pid, script, recogniser_file, chars, prepare, how, source, 
             (d / seg["file"]).unlink(missing_ok=True)
         else:
             shutil.copyfile(src_dir / seg["file"], d / seg["file"])
-    # pipeline.json kept once per version
+    # pipeline.json kept once per version (shared; the lending pack may no longer keep its own copy)
     pj_src = src_dir / "pipeline.json"
     pj_dst = site / "pipeline" / f"v{pipeline}" / "pipeline.json"
     pj_dst.parent.mkdir(parents=True, exist_ok=True)
-    if not pj_dst.exists() or sha256(pj_dst) != sha256(pj_src):
-        shutil.copy2(pj_src, pj_dst)
+    if pj_src.exists():
+        if not pj_dst.exists() or sha256(pj_dst) != sha256(pj_src):
+            shutil.copy2(pj_src, pj_dst)
+    elif not pj_dst.exists():
+        raise SystemExit(f"[adapt] no pipeline.json for version {pipeline}: {pj_src} and {pj_dst} both missing")
     pipeline_fetch = f"../../pipeline/v{pipeline}/pipeline.json"
     files = {"pipeline.json": {"sha256": sha256(pj_dst), "bytes": pj_dst.stat().st_size, "fetch": pipeline_fetch}}
     if shared:
