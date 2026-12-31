@@ -34,13 +34,12 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from msocr.config import DATA
+from msocr.config import DATA, MANUSCRIPTS, _image_name_pg
 from msocr.align_levenshtein import (
     align_manuscript,
     load_gt_lines,
 )
-
-from msocr.tseg import segment_pages
+from msocr.tseg import segment_pages, MODELS, DEFAULT_RUN
 from msocr.predict import predict
 from msocr.recognizer import pool
 from msocr.lm import Mix, LM, load_default, latest
@@ -73,18 +72,101 @@ def parse_manuscript_list(manuscript_str: str) -> List[Tuple[str, str]]:
     return result
 
 
+def get_base_model_manuscripts(base_model: str, tsv_path: Path = None) -> List[str]:
+    """
+    Get manuscript list for a base model from the TSV registry.
+    
+    Args:
+        base_model: Model name (e.g., "sharada14", "pool4b")
+        tsv_path: Path to scripts_models.tsv (default: config/scripts_models.tsv)
+    
+    Returns:
+        List of manuscript IDs for the base model
+    """
+    if tsv_path is None:
+        tsv_path = ROOT / "config" / "scripts_models.tsv"
+    
+    if not tsv_path.exists():
+        print(f"  WARNING: TSV file not found: {tsv_path}")
+        return []
+    
+    with open(tsv_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    
+    for i, line in enumerate(lines):
+        if i == 0:  # Skip header
+            continue
+        parts = line.strip().split("\t")
+        if len(parts) >= 3:
+            script, model_number, manuscript_list = parts[0], parts[1], parts[2]
+            if model_number == base_model:
+                manuscripts = [m.strip() for m in manuscript_list.split(",") if m.strip()]
+                print(f"  Found base model {base_model} in TSV with {len(manuscripts)} manuscripts")
+                return manuscripts
+    
+    print(f"  WARNING: Base model {base_model} not found in TSV registry")
+    return []
+
+
+def update_scripts_models_tsv(script: str, model_number: str, manuscript_list: List[str], tsv_path: Path = None):
+    """
+    Update or add a model entry in the scripts_models.tsv registry.
+    
+    Args:
+        script: Script type (e.g., "sharada", "devanagari")
+        model_number: Model name (e.g., "sharada15")
+        manuscript_list: List of manuscript IDs
+        tsv_path: Path to scripts_models.tsv (default: config/scripts_models.tsv)
+    """
+    if tsv_path is None:
+        tsv_path = ROOT / "config" / "scripts_models.tsv"
+    
+    # Read existing lines
+    lines = []
+    if tsv_path.exists():
+        with open(tsv_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    
+    # Find existing entry or prepare new one
+    manuscript_str = ",".join(manuscript_list)
+    new_line = f"{script}\t{model_number}\t{manuscript_str}\n"
+    found = False
+    
+    for i, line in enumerate(lines):
+        if i == 0:
+            continue  # Skip header
+        parts = line.strip().split("\t")
+        if len(parts) >= 2 and parts[1] == model_number:
+            lines[i] = new_line
+            found = True
+            print(f"  Updated existing model {model_number} in TSV")
+            break
+    
+    if not found:
+        # Add new line after header
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(new_line)
+        print(f"  Added new model {model_number} to TSV")
+    
+    # Write back
+    with open(tsv_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    
+    print(f"  TSV updated: {tsv_path}")
+
+
 def parse_language_model(lm_spec: str) -> Any:
     """
     Parse language model specification like "lexica:0.7,own:0.3"
     Loads the default LM build and re-weights its components.
     Returns an msocr.lm.Mix object.
     """
-    # Load the default LM build (newest in data/lm/)
-    default_lm = load_default()
-    if default_lm is None:
-        raise RuntimeError("No default language model found in data/lm/")
+    folder = latest()
+    if folder is None:
+        raise RuntimeError("No LM build found in data/lm/")
     
-    # Parse user's weight spec
+    spec = json.loads((folder / "lm.json").read_text(encoding="utf-8"))
     user_weights = {}
     for part in lm_spec.split(","):
         part = part.strip()
@@ -94,31 +176,10 @@ def parse_language_model(lm_spec: str) -> Any:
         else:
             user_weights[part] = 1.0
     
-    # Re-weight the default LM's components
-    # default_lm is a Mix, so we need to access its parts
-    new_parts = []
-    for lm, old_weight in default_lm.parts:
-        # Get the component name - we need to match by order or other attribute
-        # The LM objects don't store names, so we match by order (lexica=6, own=6)
-        # Both are order 6, so we need another way. Let's check the LM class.
-        lm_name = getattr(lm, '_name', None)
-        if lm_name is None:
-            # Try to infer from the file path or other attribute
-            lm_name = getattr(lm, 'name', None)
-        # For now, use the order of parts: first is lexica, second is own
-        # This is fragile but works for the current setup
-        pass
-    
-    # Simpler approach: load the manifest directly and rebuild with new weights
-    folder = latest()
-    if folder is None:
-        raise RuntimeError("No LM build found in data/lm/")
-    
-    spec = json.loads((folder / "lm.json").read_text(encoding="utf-8"))
     components = []
     for c in spec["components"]:
         name = c["name"]
-        weight = user_weights.get(name, c["weight"])  # use user weight or default
+        weight = user_weights.get(name, c["weight"])
         lm = LM.load(folder / c["file"])
         components.append((lm, weight))
     
@@ -148,20 +209,23 @@ def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str) -> int:
     """
     Split PDF into JPG pages from start_page onwards.
     Returns the number of pages extracted.
+    
+    The start_page (e.g., "pg03") indicates the pgNN name for the FIRST extracted page.
+    So if start_page="pg03", the first extracted page (PDF page 3) becomes pg03.jpg,
+    the second becomes pg04.jpg, etc.
     """
     pdf_path = ms_dir / f"{ms_id}.pdf"
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
     
-    # Parse start page number
-    start_num = int(re.search(r"(\d+)", start_page).group(1)) if re.search(r"(\d+)", start_page) else 1
+    # Parse start page number from "pgNN" format - this is the pgNN for the first extracted page
+    start_pg_num = int(re.search(r"(\d+)", start_page).group(1)) if re.search(r"(\d+)", start_page) else 1
     
-    # Use pdftoppm or similar to extract pages
-    # We'll use pdfimages or pdftoppm -jpeg
-    jpg_dir = ms_dir
-    jpg_dir.mkdir(exist_ok=True)
+    # Also need the PDF page number to start extraction from
+    # By convention, if start_page is "pg03", we extract from PDF page 3
+    pdf_start_page = start_pg_num
     
-    # First, get total pages using pdfinfo
+    # Get total pages using pdfinfo
     result = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True)
     total_pages = 0
     for line in result.stdout.split("\n"):
@@ -172,200 +236,240 @@ def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str) -> int:
     if total_pages == 0:
         raise RuntimeError(f"Could not determine page count for {pdf_path}")
     
-    print(f"  PDF has {total_pages} pages, extracting from page {start_num}")
+    print(f"  PDF has {total_pages} pages, extracting from PDF page {pdf_start_page} as pg{start_pg_num:02d}.jpg")
     
     # Extract pages using pdftoppm
-    # pdftoppm -jpeg -f {start} -l {end} input.pdf output_prefix
-    # This creates files like output_prefix-1.jpg, output_prefix-2.jpg, etc.
     out_prefix = ms_dir / ms_id
     subprocess.run([
         "pdftoppm", "-jpeg", 
-        "-f", str(start_num),
+        "-f", str(pdf_start_page),
         "-l", str(total_pages),
         str(pdf_path), str(out_prefix)
     ], check=True)
     
-    # Rename to pgNN.jpg format (01, 02, ...)
+    # Rename to pgNN.jpg format starting from start_pg_num
+    # pdftoppm outputs files like {prefix}-03.jpg, {prefix}-04.jpg (2-digit zero-padded)
     extracted = 0
-    for i in range(start_num, total_pages + 1):
-        src = ms_dir / f"{ms_id}-{i}.jpg"
+    for i in range(pdf_start_page, total_pages + 1):
+        # pdftoppm uses 2-digit zero-padded page numbers
+        src = ms_dir / f"{ms_id}-{i:02d}.jpg"
         if src.exists():
-            page_num = i - start_num + 1
+            page_num = start_pg_num + (i - pdf_start_page)
             dst = ms_dir / f"pg{page_num:02d}.jpg"
             src.rename(dst)
             extracted += 1
+        else:
+            # Try without zero-padding as fallback
+            src = ms_dir / f"{ms_id}-{i}.jpg"
+            if src.exists():
+                page_num = start_pg_num + (i - pdf_start_page)
+                dst = ms_dir / f"pg{page_num:02d}.jpg"
+                src.rename(dst)
+                extracted += 1
     
-    print(f"  Extracted {extracted} pages as pg01.jpg .. pg{extracted:02d}.jpg")
+    end_pg = start_pg_num + extracted - 1
+    print(f"  Extracted {extracted} pages as pg{start_pg_num:02d}.jpg .. pg{end_pg:02d}.jpg")
     return extracted
 
 
-def extract_ground_truth_from_xml(ms_id: str, ms_dir: Path, start_page: str, num_pages: int):
+def extract_ground_truth_from_xml(ms_id: str, ms_dir: Path, start_page: str, num_pages: int) -> List[str]:
     """
-    Extract ground truth text from TEI XML and write to corrected/pgNN.txt files.
-    Each page's text lines are written one per line.
+    Extract ground truth text from TEI XML and write gt_lines.jsonl.
+    
+    Maps XML folios sequentially to pgNN starting from start_page.
+    E.g., if start_page="pg03" and XML has folios [1v, 2r, 2v, 3r, 3v],
+    they map to pg03, pg04, pg05, pg06, pg07 respectively.
+    
+    Returns list of pgNN page names that have XML ground truth.
     """
+    from lxml import etree
+    import re
+    import unicodedata
+    import collections
+    
     xml_path = ms_dir / f"{ms_id}.xml"
     if not xml_path.exists():
         raise FileNotFoundError(f"XML not found: {xml_path}")
     
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
+    # Parse start page number from "pgNN" format
+    start_pg_num = int(re.search(r"(\d+)", start_page).group(1)) if re.search(r"(\d+)", start_page) else 1
     
-    # Define TEI namespace
-    ns = {"tei": "http://www.tei-c.org/ns/1.0"}
+    print(f"  Extracting ground truth from XML (mapping to pg{start_pg_num:02d} onwards)...")
     
-    # Find all pb (page break) elements - these mark page boundaries
-    # They can be at different levels, so search recursively
-    pb_elements = list(root.iter("{http://www.tei-c.org/ns/1.0}pb"))
+    # Parse TEI XML - same logic as msocr.gt.extract
+    tree = etree.parse(str(xml_path), etree.XMLParser(remove_comments=True, recover=True))
     
-    if not pb_elements:
-        # Try without namespace
-        pb_elements = list(root.iter("pb"))
+    def _local(el):
+        return etree.QName(el).localname if isinstance(el.tag, str) else None
     
-    print(f"  Found {len(pb_elements)} <pb> elements in XML")
+    DROP = {"note", "del", "corr", "supplied"}
+    JOIN_A = {"ा": "आ", "ो": "ओ", "ौ": "औ"}
     
-    # Parse start page number
-    start_num = int(re.search(r"(\d+)", start_page).group(1)) if re.search(r"(\d+)", start_page) else 1
+    body = next(e for e in tree.iter() if _local(e) == "body")
     
-    # We need to extract text content between pb elements
-    # This is complex; we'll use a simpler approach: get all text lines from the XML
-    # and associate them with pages based on pb elements
+    lines = []  # dicts in document order
+    dropped = collections.Counter()
+    cur = {"page": None, "line": None}
     
-    corrected_dir = ms_dir / "corrected"
-    corrected_dir.mkdir(exist_ok=True)
+    def emit(text):
+        if text and cur["line"] is not None:
+            cur["line"]["buf"].append(text)
     
-    # For each page we extracted, write the corresponding GT lines
-    # The XML structure varies; we'll try to find text content near each pb
-    
-    # Simple approach: extract all text from <ab>, <p>, <l>, etc. elements
-    # and distribute across pages based on pb markers
-    
-    # Get all text-bearing elements in document order
-    text_elements = []
-    for elem in root.iter():
-        if elem.tag.endswith(("ab", "p", "l", "lg", "div", "head", "item")):
-            text = get_tei_text(elem, ns)
-            if text.strip():
-                text_elements.append(text.strip())
-    
-    # If we have fewer text elements than pages, just write what we have
-    # This is a simplified extraction - in practice you'd want more sophisticated
-    # TEI processing matching the gt.py logic
-    
-    # For now, write placeholder - the user should review and correct
-    for page_idx in range(num_pages):
-        page_num = page_idx + 1
-        corrected_file = corrected_dir / f"pg{page_num:02d}.txt"
-        
-        # Write placeholder - in real use, this would be populated from XML
-        # We'll write a note for the user to fill in
-        with open(corrected_file, "w", encoding="utf-8") as f:
-            f.write(f"# Page {page_num} ground truth - EXTRACT FROM XML MANUALLY\n")
-            f.write(f"# Source: {xml_path}\n")
-            f.write(f"# Line 1\n")
-            f.write(f"# Line 2\n")
-            # ... user fills in actual lines
-        
-    print(f"  Created {num_pages} placeholder corrected/pgNN.txt files")
-    print(f"  WARNING: You must manually fill in ground truth from {xml_path}")
-
-
-def get_tei_text(elem: ET.Element, ns: Dict[str, str]) -> str:
-    """Extract text from TEI element following gt.py editorial rules."""
-    # This is a simplified version of msocr.gt.resolve()
-    parts = []
-    
-    for child in elem:
-        tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
-        if tag == "choice":
-            # <choice><orig>X</orig><corr>Y</corr></choice> -> X
-            orig = child.find("tei:orig", ns)
-            if orig is not None:
-                parts.append(get_tei_text(orig, ns))
-        elif tag == "surplus":
-            parts.append(get_tei_text(child, ns))
-        elif tag == "unclear":
-            parts.append(get_tei_text(child, ns))
-        elif tag == "add":
-            parts.append(get_tei_text(child, ns))
-        elif tag == "del":
-            pass  # dropped
-        elif tag == "supplied":
-            pass  # dropped
-        elif tag == "note":
-            pass  # dropped
+    def walk(el):
+        tag = _local(el)
+        if tag == "pb":
+            pb = el.get("n")
+            cur["page"], cur["line"] = pb, None
+        elif tag == "lb":
+            cur["line"] = {"page": cur["page"], "n": int(el.get("n")), "buf": []}
+            lines.append(cur["line"])
         elif tag == "space":
-            qty = child.get("quantity", "1")
-            try:
-                parts.append(" " * int(qty))
-            except ValueError:
-                parts.append(" ")
-        elif tag in ("hi", "quote", "lg", "div", "head", "item", "ab", "p", "l"):
-            parts.append(get_tei_text(child, ns))
-        else:
-            # Recurse for other elements
-            parts.append(get_tei_text(child, ns))
+            emit(" ")
+        elif tag in DROP:
+            dropped[tag] += 1
+        elif tag is not None:
+            emit(el.text)
+            for child in el:
+                walk(child)
+                emit(child.tail)
     
-    # Add tail text
-    if elem.tail:
-        parts.append(elem.tail)
+    walk(body)
     
-    text = "".join(parts)
+    # Group lines by folio (page)
+    folio_lines = collections.defaultdict(list)
+    for ln in lines:
+        folio_lines[ln["page"]].append(ln)
     
-    # Apply Devanagari normalization: अ + ा/ो/ौ -> आ/ओ/औ
-    text = re.sub(r"अ(?=[ाोौ])", "", text)
+    # Sort folios by their appearance order in the XML (first occurrence)
+    folio_order = []
+    for ln in lines:
+        if ln["page"] not in folio_order:
+            folio_order.append(ln["page"])
     
-    return text
+    print(f"  Found {len(folio_order)} folios: {folio_order}")
+    print(f"  Total lines: {len(lines)}")
+    
+    # Map folios sequentially to pgNN starting from start_pg_num
+    out = []
+    pg_pages_with_gt = []  # Track which pgNN pages have ground truth
+    for idx, folio in enumerate(folio_order):
+        pg_num = start_pg_num + idx
+        pg_name = f"pg{pg_num:02d}"
+        pg_image = f"{pg_name}.jpg"
+        pg_pages_with_gt.append(pg_name)
+        
+        for ln in folio_lines[folio]:
+            spaced = unicodedata.normalize("NFC", re.sub(r"\s+", " ", "".join(ln["buf"])).strip())
+            spaced = re.sub("अ([ाोौ])", lambda m: JOIN_A[m.group(1)], spaced)
+            out.append({
+                "page": pg_name,  # use pgNN as page identifier
+                "image": pg_image,
+                "n": ln["n"],
+                "text": spaced.replace(" ", ""),
+                "text_spaced": spaced,
+            })
+    
+    # Write gt_lines.jsonl
+    gt_path = ms_dir / "gt_lines.jsonl"
+    gt_path.parent.mkdir(exist_ok=True)
+    with open(gt_path, "w", encoding="utf-8") as f:
+        for rec in out:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    
+    print(f"  Wrote {len(out)} lines to gt_lines.jsonl ({len(folio_order)} pages)")
+    # NOTE: Do NOT write to corrected/ directory - that's for human-corrected predictions only.
+    # The gt_lines.jsonl is the ground truth source for alignment and training.
+    
+    return pg_pages_with_gt
 
 
-def run_segmentation(ms_id: str, ms_dir: Path, segmenter_model: str = "tseg2"):
-    """Run tseg segmentation on all page images."""
+def run_segmentation(ms_id: str, ms_dir: Path, segmenter_model: str = "tseg2", page_list: List[str] = None):
+    """Run tseg segmentation on specified page images."""
     print(f"  Running {segmenter_model} segmentation...")
     
-    # Find all pgNN.jpg files
-    page_images = sorted(ms_dir.glob("pg*.jpg"))
+    if page_list is None:
+        # Find all pgNN.jpg files
+        page_images = sorted(ms_dir.glob("pg*.jpg"))
+    else:
+        # Only use specified pages
+        page_images = [ms_dir / f"{pg}.jpg" for pg in page_list]
+        page_images = [img for img in page_images if img.exists()]
+    
     if not page_images:
         print(f"  No page images found in {ms_dir}")
         return
     
-    page_stems = [img.stem for img in page_images]
+    # Use full filenames with extension (as expected by tseg.segment_pages)
+    page_filenames = [img.name for img in page_images]
+    
+    # Resolve model path - if it's a full path to a .pt file, use directly; otherwise treat as model name under MODELS
+    segmenter_path = Path(segmenter_model)
+    if segmenter_path.suffix == ".pt" and segmenter_path.exists():
+        model_path = str(segmenter_path)
+    else:
+        model_path = str(MODELS / segmenter_model / "best.pt")
     
     # Call msocr.tseg.segment_pages
-    segment_pages(ms_id, page_stems, model=segmenter_model)
+    segment_pages(ms_id, page_filenames, model=model_path)
     
-    print(f"  Segmented {len(page_stems)} pages")
+    print(f"  Segmented {len(page_filenames)} pages")
 
 
-def run_prediction(ms_id: str, ms_dir: Path, recogniser_model: str, language_model: Any):
+def run_prediction(ms_id: str, ms_dir: Path, recogniser_model: str, language_model: Any, page_list: List[str] = None):
     """Run base recogniser prediction on segmented lines."""
     print(f"  Running prediction with {recogniser_model}...")
     
-    # Find all page stems that have segmentation
-    pred_dir = ms_dir / "lines" / "pred"
-    if not pred_dir.exists():
-        print(f"  No pred directory found, skipping prediction")
+    if page_list is None:
+        # Find all page images that have segmentation JSON files
+        seg_dir = ms_dir / "seg_torch"
+        if not seg_dir.exists():
+            print(f"  No seg_torch directory found, skipping prediction")
+            return
+        
+        # Get page filenames from segmentation JSON files (add .jpg extension)
+        seg_files = sorted(seg_dir.glob("*.json"))
+        if not seg_files:
+            print(f"  No segmentation files found")
+            return
+        
+        page_filenames = [f.stem + ".jpg" for f in seg_files]
+    else:
+        # Only use specified pages that have segmentation
+        seg_dir = ms_dir / "seg_torch"
+        page_filenames = []
+        for pg in page_list:
+            seg_file = seg_dir / f"{pg}.json"
+            if seg_file.exists():
+                page_filenames.append(f"{pg}.jpg")
+            else:
+                print(f"  Warning: No segmentation for {pg}, skipping")
+    
+    if not page_filenames:
+        print(f"  No pages to predict")
         return
     
-    page_stems = sorted(set(f.stem.split("_")[0] for f in pred_dir.glob("*.png")))
-    
-    if not page_stems:
-        print(f"  No segmented lines found")
-        return
+    # Resolve recogniser model path
+    recogniser_path = Path(recogniser_model)
+    if not recogniser_path.is_absolute() and not recogniser_path.exists():
+        pool_model_path = DATA / "pool" / "models" / recogniser_model / "best.pt"
+        if pool_model_path.exists():
+            recogniser_path = pool_model_path
     
     # Call msocr.predict.predict
-    predict(ms_id, page_stems, model=recogniser_model, lm=language_model)
+    predict(ms_id, page_filenames, model=str(recogniser_path), lm=language_model)
     
-    print(f"  Predicted {len(page_stems)} pages")
+    print(f"  Predicted {len(page_filenames)} pages")
 
 
-def build_gt_lines_jsonl(ms_id: str, ms_dir: Path, threshold: float = 0.40, gt_source: str = "corrected"):
-    """Build gt_lines.jsonl using Levenshtein alignment."""
+def build_gt_lines_jsonl(ms_id: str, ms_dir: Path, threshold: float = 0.40, gt_source: str = "gt_lines"):
+    """Build gt_lines.jsonl using Levenshtein alignment. Also saves alignment mappings for training."""
     print(f"  Building gt_lines.jsonl with threshold {threshold} (GT source: {gt_source})...")
     
     result = align_manuscript(ms_id, threshold=threshold, gt_source=gt_source)
     
     mapped = result["mapped_lines"]
     stats = result["stats"]
+    per_page = result["per_page"]
     
     print(f"    Mapped: {stats['total_mapped']} lines")
     print(f"    Unmapped pred: {stats['total_unmapped_pred']}")
@@ -377,17 +481,44 @@ def build_gt_lines_jsonl(ms_id: str, ms_dir: Path, threshold: float = 0.40, gt_s
     
     with open(gt_path, "w", encoding="utf-8") as f:
         for entry in mapped:
-            # Format compatible with existing gt_lines.jsonl
+            # image field should be the PAGE image name (e.g., pg03.jpg), not line image
+            page_image = f"{entry['page']}.jpg"
             f.write(json.dumps({
-                "image": entry["image"],
+                "image": page_image,
                 "gt_text": entry["gt_text"],
                 "page": entry["page"],
                 "n": entry["gt_line"],
                 "text": entry["gt_text"],
-                "text_spaced": entry["gt_text"],  # simplified
+                "text_spaced": entry["gt_text"],
             }, ensure_ascii=False) + "\n")
     
     print(f"  Wrote {len(mapped)} lines to {gt_path}")
+    
+    # Save alignment mappings for use in creating training line images
+    # The mapped entries have "image" (predicted line file) and "row" (row_idx) fields
+    page_mappings = {}
+    for page in per_page:
+        # For this page's mapped lines, get row indices directly from "row" field
+        page_mapped = [m for m in mapped if m["page"] == page]
+        row_indices = [m.get("row") for m in page_mapped]
+        page_mappings[page] = {
+            "mapped_files": [m.get("image") for m in page_mapped],
+            "row_indices": row_indices,
+            "gt_line_nums": [m.get("gt_line") for m in page_mapped],
+        }
+    
+    alignment_data = {
+        "mapped_lines": mapped,
+        "stats": stats,
+        "per_page": per_page,
+        "page_mappings": page_mappings,
+    }
+    
+    align_path = ms_dir / "alignment_mappings.json"
+    with open(align_path, "w", encoding="utf-8") as f:
+        json.dump(alignment_data, f, indent=2, ensure_ascii=False)
+    
+    print(f"  Saved alignment mappings to {align_path}")
 
 
 def split_pages_train_val_test(ms_id: str, ms_dir: Path, seed: int = 85885) -> Tuple[List[str], List[str], List[str]]:
@@ -403,7 +534,6 @@ def split_pages_train_val_test(ms_id: str, ms_dir: Path, seed: int = 85885) -> T
     
     pages = sorted(set(l["page"] for l in lines))
     
-    # Shuffle with fixed seed
     random.seed(seed)
     random.shuffle(pages)
     
@@ -416,7 +546,6 @@ def split_pages_train_val_test(ms_id: str, ms_dir: Path, seed: int = 85885) -> T
     val_pages = pages[n_train:n_train + n_val]
     test_pages = pages[n_train + n_val:]
     
-    # Write split files
     splits_dir = ms_dir / "splits"
     splits_dir.mkdir(exist_ok=True)
     
@@ -430,6 +559,453 @@ def split_pages_train_val_test(ms_id: str, ms_dir: Path, seed: int = 85885) -> T
     return train_pages, val_pages, test_pages
 
 
+def run_alignment_for_training(ms_id: str, ms_dir: Path, segmenter: str = "seg_torch"):
+    """
+    Create training line images from gt_lines.jsonl and segmentation.
+    
+    Uses the saved alignment_mappings.json to know which segmentation lines
+    correspond to GT lines (via Levenshtein alignment).
+    
+    CRITICAL: Uses the SAME row-finding logic as the prediction step (msocr.predict.rows_for_page)
+    and copies line images from lines/pred/ (created by prediction) to ensure consistency.
+    """
+    print(f"  Running alignment for training (using gt_lines.jsonl)...")
+    
+    import json
+    import collections
+    import shutil
+    from pathlib import Path
+    from PIL import Image
+    import numpy as np
+    
+    # Import the row-finding logic from predict (same as used during prediction)
+    from msocr.predict import rows_for_page
+    from msocr.pagetext import image_name
+    
+    # Load alignment mappings (saved by build_gt_lines_from_alignment)
+    align_path = ms_dir / "alignment_mappings.json"
+    if not align_path.exists():
+        raise FileNotFoundError(f"alignment_mappings.json not found: {align_path}. Run alignment step first.")
+    
+    with open(align_path, "r", encoding="utf-8") as f:
+        alignment_data = json.load(f)
+    
+    page_mappings = alignment_data.get("page_mappings", {})
+    if not page_mappings:
+        raise ValueError("No page_mappings found in alignment_mappings.json")
+    
+    # Load gt_lines.jsonl for GT text (has text_spaced)
+    gt_path = ms_dir / "gt_lines.jsonl"
+    if not gt_path.exists():
+        raise FileNotFoundError(f"gt_lines.jsonl not found: {gt_path}")
+    
+    gt_lines = []
+    with open(gt_path, "r", encoding="utf-8") as f:
+        for line in f:
+            gt_lines.append(json.loads(line))
+    
+    # Group by page and sort by n
+    by_page = collections.defaultdict(list)
+    for gt in gt_lines:
+        by_page[gt["page"]].append(gt)
+    for page in by_page:
+        by_page[page].sort(key=lambda x: x["n"])
+    
+    # Load segmentation JSON files
+    seg_dir = ms_dir / segmenter
+    if not seg_dir.exists():
+        raise FileNotFoundError(f"Segmentation directory not found: {seg_dir}")
+    
+    # Create output directories - use lines_{segmenter} format to match recognizer's lines_dir()
+    pagexml_dir = ms_dir / f"pagexml_{segmenter}"
+    pagexml_dir.mkdir(exist_ok=True)
+    lines_dir = ms_dir / f"lines_{segmenter}"
+    (lines_dir / "train").mkdir(parents=True, exist_ok=True)
+    (lines_dir / "val").mkdir(parents=True, exist_ok=True)
+    (lines_dir / "test").mkdir(parents=True, exist_ok=True)
+    preview_dir = ms_dir / f"preview_{segmenter}"
+    preview_dir.mkdir(exist_ok=True)
+    
+    # Source of line images: lines/pred/ (created by prediction step)
+    pred_lines_dir = ms_dir / "lines" / "pred"
+    if not pred_lines_dir.exists():
+        raise FileNotFoundError(f"Prediction line images not found at {pred_lines_dir}. Run prediction step first.")
+    
+    # Load existing split assignment if any
+    split_path = ms_dir / "splits"
+    train_pages = set()
+    val_pages = set()
+    test_pages = set()
+    if (split_path / "train.txt").exists():
+        train_pages = set((split_path / "train.txt").read_text().strip().split())
+    if (split_path / "val.txt").exists():
+        val_pages = set((split_path / "val.txt").read_text().strip().split())
+    if (split_path / "test.txt").exists():
+        test_pages = set((split_path / "test.txt").read_text().strip().split())
+    
+    # If no existing split, create new 60/20/20
+    if not train_pages and not val_pages and not test_pages:
+        pages = sorted(by_page.keys())
+        import random
+        random.seed(85885)
+        random.shuffle(pages)
+        n = len(pages)
+        n_train = int(n * 0.6)
+        n_val = int(n * 0.2)
+        train_pages = set(pages[:n_train])
+        val_pages = set(pages[n_train:n_train + n_val])
+        test_pages = set(pages[n_train + n_val:])
+        # Save splits
+        for name, page_set in [("train", train_pages), ("val", val_pages), ("test", test_pages)]:
+            (split_path / f"{name}.txt").write_text("\n".join(sorted(page_set)) + "\n")
+    
+    accepted = 0
+    total_lines = 0
+    
+    for page in sorted(by_page.keys()):
+        gt_page_lines = by_page[page]
+        seg_path = seg_dir / f"{page}.json"
+        
+        if not seg_path.exists():
+            print(f"    {page}: no segmentation JSON, skipping")
+            continue
+        
+        # Get alignment mappings for this page
+        page_mapping = page_mappings.get(page)
+        if not page_mapping:
+            print(f"    {page}: no alignment mapping, skipping")
+            continue
+        
+        row_indices = page_mapping["row_indices"]
+        gt_line_nums = page_mapping.get("gt_line_nums", [])
+        if not row_indices or any(r is None for r in row_indices):
+            print(f"    {page}: missing row indices in mapping, skipping")
+            continue
+        
+        if not gt_line_nums or len(gt_line_nums) != len(row_indices):
+            print(f"    {page}: missing or mismatched gt_line_nums in mapping, skipping")
+            continue
+        
+        # Use the SAME row-finding logic as prediction step to get exact same rows
+        # rows_for_page returns (merged_rows, size, note, warn)
+        # merged_rows is list of (baseline, outline) tuples
+        try:
+            merged_rows, size, note, warn = rows_for_page(ms_id, f"{page}.jpg")
+        except Exception as e:
+            print(f"    {page}: row finding failed: {e}, skipping")
+            continue
+        
+        if not merged_rows:
+            print(f"    {page}: no rows found, skipping")
+            continue
+        
+        # Select only the mapped rows (row_indices maps to merged_rows positions)
+        # Keep both the row index (for sourcing prediction image) and the row data
+        mapped_rows = [(i, merged_rows[i]) for i in row_indices if i < len(merged_rows)]
+        
+        if len(mapped_rows) != len(gt_line_nums):
+            print(f"    {page}: row count mismatch after mapping (mapped_rows={len(mapped_rows)}, gt_line_nums={len(gt_line_nums)}), skipping")
+            continue
+        
+        # Build a lookup from GT line number (n) to GT line data
+        gt_by_n = {gt["n"]: gt for gt in gt_page_lines}
+        
+        # Verify all gt_line_nums exist in gt_page_lines
+        missing_gt = [n for n in gt_line_nums if n not in gt_by_n]
+        if missing_gt:
+            print(f"    {page}: GT line numbers not found in gt_lines.jsonl: {missing_gt}, skipping")
+            continue
+        
+        # Create PAGE XML
+        from xml.sax.saxutils import escape
+        
+        # Build PAGE XML
+        xml_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2013-07-15">',
+            f'  <Page imageFilename="{page}.jpg" imageWidth="{size[0]}" imageHeight="{size[1]}">',
+            '    <TextRegion type="paragraph" id="r0">',
+        ]
+        
+        # For preview
+        preview_rows = []
+        
+        # Create line images and PAGE XML entries
+        # line_idx: sequential index for destination files (0, 1, 2...)
+        # row_idx: original index in merged_rows (for sourcing prediction image)
+        # gt_line_num: the GT line number (n field) for this mapping
+        for line_idx, ((row_idx, (baseline, outline)), gt_line_num) in enumerate(zip(mapped_rows, gt_line_nums)):
+            gt = gt_by_n[gt_line_num]
+            text = gt["text"]
+            
+            # LINE ID
+            line_id = f"l{line_idx}"
+            
+            # PAGE XML entry
+            # Baseline
+            baseline_str = " ".join(f"{p[0]},{p[1]}" for p in baseline)
+            # Outline
+            outline_str = " ".join(f"{p[0]},{p[1]}" for p in outline)
+            
+            xml_lines.append(f'      <TextLine id="{line_id}">')
+            xml_lines.append(f'        <Baseline points="{baseline_str}"/>')
+            xml_lines.append(f'        <Coords points="{outline_str}"/>')
+            xml_lines.append(f'        <TextEquiv><Unicode>{escape(text)}</Unicode></TextEquiv>')
+            xml_lines.append('      </TextLine>')
+            
+            # COPY line image from lines/pred/ (created by prediction step)
+            # Prediction uses image_name(stem, "main", row_idx+1) for main text
+            # row_idx is 0-based in merged_rows, image_name uses 1-based
+            pred_line_filename = image_name(page, "main", row_idx + 1)
+            pred_line_path = pred_lines_dir / pred_line_filename
+            
+            if not pred_line_path.exists():
+                print(f"    {page}: prediction line image not found: {pred_line_filename} (row_idx={row_idx}), skipping page")
+                break
+            
+            # Determine split
+            if page in train_pages:
+                split = "train"
+            elif page in val_pages:
+                split = "val"
+            elif page in test_pages:
+                split = "test"
+            else:
+                split = "train"
+            
+            # Copy line image (destination uses sequential line_idx)
+            line_filename = f"{page}_{line_idx+1:02d}.png"
+            shutil.copy2(pred_line_path, lines_dir / split / line_filename)
+            
+            # Save ground truth text file (required by recognizer.load_split)
+            gt_filename = f"{page}_{line_idx+1:02d}.gt.txt"
+            (lines_dir / split / gt_filename).write_text(text, encoding="utf-8")
+            
+            preview_rows.append((baseline, outline))
+        
+        else:  # only if loop wasn't broken
+            xml_lines.extend([
+                '    </TextRegion>',
+                '  </Page>',
+                '</PcGts>'
+            ])
+            
+            # Write PAGE XML
+            xml_path = pagexml_dir / f"{page}.xml"
+            xml_path.write_text("\n".join(xml_lines), encoding="utf-8")
+            
+            # Also save rows JSON for prediction (using same format as prediction step)
+            rows_json_path = pagexml_dir / f"{page}.json"
+            rows_json_path.write_text(json.dumps([
+                {"baseline": [[float(q) for q in p] for p in baseline],
+                 "outline": [[float(q) for q in p] for p in outline],
+                 "text": gt_by_n[gt_line_num]["text"]}
+                for (row_idx, (baseline, outline)), gt_line_num in zip(mapped_rows, gt_line_nums)
+            ], ensure_ascii=False), encoding="utf-8")
+            
+            accepted += 1
+            total_lines += len(mapped_rows)
+            
+            # Preview image (first few)
+            if accepted <= 3:
+                img_path = ms_dir / f"{page}.jpg"
+                with Image.open(img_path) as im:
+                    im = im.convert("RGB")
+                    from PIL import ImageDraw
+                    dr = ImageDraw.Draw(im)
+                    for line_idx, (baseline, outline) in enumerate(preview_rows):
+                        color = (0, 90, 255) if line_idx % 2 == 0 else (255, 60, 0)
+                        dr.polygon([tuple(p) for p in outline], outline=color)
+                        dr.text((outline[0][0] - 28, outline[0][1] - 12), str(line_idx+1), fill=(0, 0, 0))
+                    im.save(preview_dir / f"{page}.jpg")
+            
+            continue
+        
+        # If we broke out of the loop due to missing line image
+        print(f"    {page}: skipped due to missing prediction line images")
+    
+    print(f"    Pages accepted: {accepted} ({total_lines} lines)")
+    print(f"    Train pages: {len(train_pages)}, Val pages: {len(val_pages)}, Test pages: {len(test_pages)}")
+    print(f"    Line images in: {lines_dir}")
+    
+    # Create split files for pool training (train_seg_torch.txt, val_seg_torch.txt, test_seg_torch.txt)
+    # These should be in the manuscript directory and list the pagexml XML files
+    for split_name, page_set in [("train", train_pages), ("val", val_pages), ("test", test_pages)]:
+        split_file = ms_dir / f"{split_name}_{segmenter}.txt"
+        with open(split_file, "w") as f:
+            for page in sorted(page_set):
+                f.write(f"{pagexml_dir.name}/{page}.xml\n")
+        print(f"    Created {split_file} with {len(page_set)} pages")
+    
+    return accepted, total_lines
+
+
+def register_manuscript_in_config(ms_id: str, script: str = "sharada"):
+    """Auto-register manuscript in msocr/config.py MANUSCRIPTS registry."""
+    config_path = ROOT / "msocr" / "config.py"
+    
+    with open(config_path, "r") as f:
+        content = f.read()
+    
+    # Check if already registered
+    if f'MANUSCRIPTS["{ms_id}"]' in content:
+        print(f"  {ms_id} already registered in config.py")
+        return
+    
+    # Ensure _image_name_pg function exists in config.py
+    if "_image_name_pg" not in content:
+        # Add the function after _image_name_as_folio
+        lines = content.split("\n")
+        insert_idx = -1
+        for i, line in enumerate(lines):
+            if "def _image_name_as_folio" in line:
+                # Find the end of this function
+                for j in range(i+1, len(lines)):
+                    if lines[j].startswith("def ") or lines[j].startswith("MANUSCRIPTS["):
+                        insert_idx = j
+                        break
+                break
+        
+        if insert_idx > 0:
+            func_def = '''def _image_name_pg(num):
+    """New manuscripts using pgNN naming: pg01, pg02, ... -> pg01.jpg, pg02.jpg, ..."""
+    # num is already the pgNN string like "pg03"
+    if str(num).startswith("pg"):
+        return f"{num}.jpg"
+    # fallback: assume it's a number
+    return f"pg{int(num):02d}.jpg"
+
+'''
+            lines.insert(insert_idx, func_def.rstrip())
+            content = "\n".join(lines)
+            print(f"  Added _image_name_pg function to config.py")
+        else:
+            print(f"  WARNING: Could not find location to add _image_name_pg")
+    
+    # Use _image_name_pg for new manuscripts with pgNN naming
+    image_name_func = "_image_name_pg"
+    
+    # Find the TRAINING constant definition
+    # We'll add the entry before the last line of the file
+    new_entry = f'''MANUSCRIPTS["{ms_id}"] = {{
+    "images": DATA / "{ms_id}",
+    "image_name": {image_name_func},
+    "text": "{script}",
+    "commentary": "{script}",
+    "tei": TRAINING / "midf" / "{ms_id}.xml",
+}}
+
+'''
+    
+    # Insert before the last non-empty line
+    lines = content.split("\n")
+    insert_idx = len(lines) - 1
+    while insert_idx >= 0 and not lines[insert_idx].strip():
+        insert_idx -= 1
+    
+    lines.insert(insert_idx, new_entry.rstrip())
+    
+    with open(config_path, "w") as f:
+        f.write("\n".join(lines))
+    
+    print(f"  Registered {ms_id} in config.py with {image_name_func}")
+
+
+def update_scripts_models_tsv(script: str, model_number: str, manuscript_list: List[str]):
+    """Update config/scripts_models.tsv with new model entry."""
+    tsv_path = ROOT / "config" / "scripts_models.tsv"
+    
+    entries = []
+    with open(tsv_path, "r") as f:
+        lines = f.readlines()
+    
+    for line in lines[1:]:
+        line = line.strip()
+        if line:
+            parts = line.split("\t")
+            if len(parts) == 3:
+                entries.append(parts)
+    
+    # Check if model already exists
+    existing = False
+    for i, entry in enumerate(entries):
+        if entry[1] == model_number:
+            entries[i] = [script, model_number, ",".join(manuscript_list)]
+            existing = True
+            break
+    
+    if not existing:
+        entries.append([script, model_number, ",".join(manuscript_list)])
+    
+    with open(tsv_path, "w") as f:
+        f.write("script\tmodel_number\tmanuscript_list\n")
+        for entry in entries:
+            f.write("\t".join(entry) + "\n")
+    
+    print(f"  Updated {tsv_path} with {model_number}")
+
+
+def update_plot_config(ms_id: str, num_pages: int):
+    """Update plot_levenshtein_unified.py MS_CONFIG with new manuscript."""
+    plot_config_path = ROOT / "tools" / "plot_levenshtein_unified.py"
+    
+    with open(plot_config_path, "r") as f:
+        content = f.read()
+    
+    if f"'{ms_id}':" in content:
+        print(f"  {ms_id} already in plot config")
+        return
+    
+    # Generate folio_order based on number of pages (assuming folio sides)
+    # For MM manuscripts, folio_order like ['1r', '1v', '2r', '2v', ...]
+    folio_order = []
+    folio_map = {}
+    for i in range(num_pages):
+        folio_num = (i // 2) + 1
+        side = 'r' if i % 2 == 0 else 'v'
+        folio = f"{folio_num}{side}"
+        folio_order.append(folio)
+        folio_map[folio] = f"pg{i+1:02d}.txt"
+    
+    # If odd number of pages, adjust last one
+    if num_pages % 2 == 1:
+        folio_order[-1] = f"{folio_num}v"  # or handle appropriately
+    
+    new_entry = f"""    '{ms_id}': {{
+        'type': 'mm',
+        'folio_order': {folio_order},
+        'draft_dir': 'drafts',
+        'draft_folio_map': {folio_map},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    }},
+"""
+    
+    # Insert after MM_104 entry
+    lines = content.split("\n")
+    insert_idx = -1
+    for i, line in enumerate(lines):
+        if "'MM_104':" in line:
+            # Find the closing brace of MM_104 entry
+            brace_count = 0
+            for j in range(i, len(lines)):
+                brace_count += lines[j].count("{")
+                brace_count -= lines[j].count("}")
+                if brace_count == 0:
+                    insert_idx = j + 1
+                    break
+            break
+    
+    if insert_idx > 0:
+        lines.insert(insert_idx, new_entry.rstrip())
+        with open(plot_config_path, "w") as f:
+            f.write("\n".join(lines))
+        print(f"  Updated plot config with {ms_id}")
+    else:
+        print(f"  WARNING: Could not auto-update plot config")
+
+
 def run_pool_training(
     new_model_name: str,
     base_model: str,
@@ -441,16 +1017,14 @@ def run_pool_training(
     holdout: int = 1
 ):
     """Run pooled training to create new model."""
-    # Resolve base model path: if it's a known pool model name, use data/pool/models/<name>/best.pt
+    # Resolve base model path
     base_model_path = Path(base_model)
     if not base_model_path.is_absolute() and not base_model_path.exists():
-        # Check if it's a pool model name
         pool_model_path = DATA / "pool" / "models" / base_model / "best.pt"
         if pool_model_path.exists():
             base_model_path = pool_model_path
             print(f"  Resolved base model to: {base_model_path}")
         else:
-            # Try as relative to current directory
             base_model_path = Path.cwd() / base_model
     
     print(f"  Running pool training: {new_model_name}")
@@ -470,35 +1044,6 @@ def run_pool_training(
     )
     
     print(f"  Training complete. Model saved as {new_model_name}")
-
-
-def update_scripts_models_tsv(script: str, model_number: str, manuscript_list: List[str]):
-    """Update config/scripts_models.tsv with new model entry."""
-    tsv_path = ROOT / "config" / "scripts_models.tsv"
-    
-    # Read existing entries
-    entries = []
-    with open(tsv_path, "r") as f:
-        lines = f.readlines()
-    
-    # Skip header
-    for line in lines[1:]:
-        line = line.strip()
-        if line:
-            parts = line.split("\t")
-            if len(parts) == 3:
-                entries.append(parts)
-    
-    # Add new entry
-    entries.append([script, model_number, ",".join(manuscript_list)])
-    
-    # Write back
-    with open(tsv_path, "w") as f:
-        f.write("script\tmodel_number\tmanuscript_list\n")
-        for entry in entries:
-            f.write("\t".join(entry) + "\n")
-    
-    print(f"  Updated {tsv_path} with {model_number}")
 
 
 # =============================================================================
@@ -585,12 +1130,11 @@ Examples:
     # Track all manuscript IDs for pooled training
     all_ms_ids = []
     
-    # Load existing manuscripts from base model's config
-    from msocr.config import MANUSCRIPTS
-    if args.base_recogniser_model in MANUSCRIPTS:
-        base_config = MANUSCRIPTS[args.base_recogniser_model]
-        all_ms_ids.extend(base_config.get("manuscripts", []))
-        print(f"Base model manuscripts: {base_config.get('manuscripts', [])}")
+    # Load existing manuscripts from base model's TSV registry
+    base_manuscripts = get_base_model_manuscripts(args.base_recogniser_model)
+    all_ms_ids.extend(base_manuscripts)
+    if base_manuscripts:
+        print(f"Base model manuscripts: {base_manuscripts}")
     
     # Process each new manuscript
     for ms_id, start_page in new_manuscripts:
@@ -601,46 +1145,69 @@ Examples:
         ms_dir = DATA / ms_id
         
         # Step 1: Copy PDF and XML
-        print(f"\n[1/8] Copying manuscript files...")
+        print(f"\n[1/10] Copying manuscript files...")
         copy_manuscript_files(ms_id, storage_dir, ms_dir)
         
         # Step 2: Split PDF to JPG
-        print(f"\n[2/8] Splitting PDF to JPG pages...")
+        print(f"\n[2/10] Splitting PDF to JPG pages...")
         num_pages = split_pdf_to_jpg(ms_id, ms_dir, start_page)
         if num_pages == 0:
             print(f"  ERROR: No pages extracted, skipping {ms_id}")
             continue
         
-        # Step 3: Extract ground truth from XML
-        print(f"\n[3/8] Extracting ground truth from XML...")
-        extract_ground_truth_from_xml(ms_id, ms_dir, start_page, num_pages)
+        # Step 3: Register manuscript in config
+        print(f"\n[3/10] Registering manuscript in config.py...")
+        register_manuscript_in_config(ms_id, args.script or "sharada")
         
-        # Step 4: Segment pages
-        print(f"\n[4/8] Segmenting pages with {args.base_segmenter_model}...")
-        run_segmentation(ms_id, ms_dir, args.base_segmenter_model)
+        # Also update in-memory MANUSCRIPTS dict for immediate use
+        if ms_id not in MANUSCRIPTS:
+            MANUSCRIPTS[ms_id] = {
+                "images": DATA / ms_id,
+                "image_name": _image_name_pg,
+                "text": args.script or "sharada",
+                "commentary": args.script or "sharada",
+                "tei": Path("/Users/Shared/drdhaval2785/training_data/midf") / f"{ms_id}.xml",
+            }
+            print(f"  Added {ms_id} to in-memory MANUSCRIPTS registry")
         
-        # Step 5: Run base model prediction
-        print(f"\n[5/8] Running base model prediction...")
-        run_prediction(ms_id, ms_dir, args.base_recogniser_model, language_model)
+        # Step 4: Extract ground truth from XML
+        print(f"\n[4/10] Extracting ground truth from XML...")
+        pg_pages_with_gt = extract_ground_truth_from_xml(ms_id, ms_dir, start_page, num_pages)
         
-        # Step 6: Levenshtein alignment and build gt_lines.jsonl
-        print(f"\n[6/8] Building gt_lines.jsonl with Levenshtein alignment...")
-        build_gt_lines_jsonl(ms_id, ms_dir, args.threshold)
+        # Step 5: Segment pages (only those with XML ground truth)
+        print(f"\n[5/10] Segmenting pages with {args.base_segmenter_model}...")
+        run_segmentation(ms_id, ms_dir, args.base_segmenter_model, pg_pages_with_gt)
         
-        # Step 7: Split pages train/val/test
-        print(f"\n[7/8] Splitting pages train/val/test (60/20/20)...")
+        # Step 6: Run base model prediction (only those with XML ground truth)
+        print(f"\n[6/10] Running base model prediction...")
+        run_prediction(ms_id, ms_dir, args.base_recogniser_model, language_model, pg_pages_with_gt)
+        
+        # Step 7: Levenshtein alignment and build gt_lines.jsonl
+        print(f"\n[7/10] Building gt_lines.jsonl with Levenshtein alignment...")
+        build_gt_lines_jsonl(ms_id, ms_dir, args.threshold, gt_source="gt_lines")
+        
+        # Step 8: Split pages train/val/test
+        print(f"\n[8/10] Splitting pages train/val/test (60/20/20)...")
         split_pages_train_val_test(ms_id, ms_dir)
+        
+        # Step 9: Create training line images (alignment)
+        print(f"\n[9/10] Creating training line images from alignment...")
+        run_alignment_for_training(ms_id, ms_dir, "seg_torch")
+        
+        # Step 10: Update plot config
+        print(f"\n[10/10] Updating plot_levenshtein_unified.py config...")
+        update_plot_config(ms_id, num_pages)
         
         # Add to list for pooled training
         all_ms_ids.append(ms_id)
         
         print(f"\nCompleted processing {ms_id}")
     
-    # Step 8: Run pooled training
+    # Pooled training
     print(f"\n{'='*60}")
     print(f"POOLED TRAINING: {args.new_recogniser_model_name}")
     print(f"{'='*60}")
-    print(f"\n[8/8] Training new model with all manuscripts...")
+    print(f"\n[10/10] Training new model with all manuscripts...")
     print(f"    Total manuscripts: {len(all_ms_ids)}")
     print(f"    Manuscripts: {', '.join(all_ms_ids)}")
     

@@ -43,6 +43,15 @@ MS_CONFIG = {
         'gt_line_key': 'n',
         'gt_text_key': 'text',
     },
+    'MM_103': {
+        'type': 'mm',
+        'folio_order': ['1r', '1v', '2r', '2v', '3r', '3v', '4r', '4v', '5r', '5v', '6r', '6v', '7r', '7v', '8r', '8v', '9r', '9v', '10r', '10v', '11r', '11v', '12r', '12v', '13r', '13v', '14r', '14v', '15r', '15v', '16r', '16v', '17r', '17v', '18r', '18v', '19r', '19v', '20r', '20v', '21r', '21v', '22r', '22v', '23r', '23v', '24r', '24v', '25r', '25v', '26r', '26v', '27r', '27v', '28r', '28v', '29r', '29v', '30r', '30v', '31r', '31v', '32r', '32v', '33r', '33v', '34r', '34v', '35r', '35v', '36r', '36v', '37r', '37v', '38r', '38v', '39r', '39v', '40r', '40v', '41r', '41v', '42r', '42v', '43r', '43v', '44v'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'1r': 'pg01.txt', '1v': 'pg02.txt', '2r': 'pg03.txt', '2v': 'pg04.txt', '3r': 'pg05.txt', '3v': 'pg06.txt', '4r': 'pg07.txt', '4v': 'pg08.txt', '5r': 'pg09.txt', '5v': 'pg10.txt', '6r': 'pg11.txt', '6v': 'pg12.txt', '7r': 'pg13.txt', '7v': 'pg14.txt', '8r': 'pg15.txt', '8v': 'pg16.txt', '9r': 'pg17.txt', '9v': 'pg18.txt', '10r': 'pg19.txt', '10v': 'pg20.txt', '11r': 'pg21.txt', '11v': 'pg22.txt', '12r': 'pg23.txt', '12v': 'pg24.txt', '13r': 'pg25.txt', '13v': 'pg26.txt', '14r': 'pg27.txt', '14v': 'pg28.txt', '15r': 'pg29.txt', '15v': 'pg30.txt', '16r': 'pg31.txt', '16v': 'pg32.txt', '17r': 'pg33.txt', '17v': 'pg34.txt', '18r': 'pg35.txt', '18v': 'pg36.txt', '19r': 'pg37.txt', '19v': 'pg38.txt', '20r': 'pg39.txt', '20v': 'pg40.txt', '21r': 'pg41.txt', '21v': 'pg42.txt', '22r': 'pg43.txt', '22v': 'pg44.txt', '23r': 'pg45.txt', '23v': 'pg46.txt', '24r': 'pg47.txt', '24v': 'pg48.txt', '25r': 'pg49.txt', '25v': 'pg50.txt', '26r': 'pg51.txt', '26v': 'pg52.txt', '27r': 'pg53.txt', '27v': 'pg54.txt', '28r': 'pg55.txt', '28v': 'pg56.txt', '29r': 'pg57.txt', '29v': 'pg58.txt', '30r': 'pg59.txt', '30v': 'pg60.txt', '31r': 'pg61.txt', '31v': 'pg62.txt', '32r': 'pg63.txt', '32v': 'pg64.txt', '33r': 'pg65.txt', '33v': 'pg66.txt', '34r': 'pg67.txt', '34v': 'pg68.txt', '35r': 'pg69.txt', '35v': 'pg70.txt', '36r': 'pg71.txt', '36v': 'pg72.txt', '37r': 'pg73.txt', '37v': 'pg74.txt', '38r': 'pg75.txt', '38v': 'pg76.txt', '39r': 'pg77.txt', '39v': 'pg78.txt', '40r': 'pg79.txt', '40v': 'pg80.txt', '41r': 'pg81.txt', '41v': 'pg82.txt', '42r': 'pg83.txt', '42v': 'pg84.txt', '43r': 'pg85.txt', '43v': 'pg86.txt', '44r': 'pg87.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
     'MM_002': {
         'type': 'mm',
         'folio_order': ['1v', '2r', '2v', '3r', '3v', '4r'],

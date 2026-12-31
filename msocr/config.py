@@ -93,6 +93,15 @@ def _image_name_as_folio(num):
     return f"pg{int(num):02d}.jpg"
 
 
+def _image_name_pg(num):
+    """New manuscripts using pgNN naming: pg01, pg02, ... -> pg01.jpg, pg02.jpg, ..."""
+    # num is already the pgNN string like "pg03"
+    if str(num).startswith("pg"):
+        return f"{num}.jpg"
+    # fallback: assume it's a number
+    return f"pg{int(num):02d}.jpg"
+
+
 MANUSCRIPTS["AS_003"] = {
     "images": TRAINING / "midf" / "AS_003" / "raw",
     "image_name": _image_name_as_folio,
@@ -149,7 +158,6 @@ MANUSCRIPTS["MM_104"] = {
     "commentary": "midf",
     "tei": TRAINING / "midf" / "MM_104.xml",
 }
-
 def _image_name_sk201(num):
     """SK_201's pages are numbered 7-95 directly: page N -> pgNN.jpg"""
     return f"pg{int(num):02d}.jpg"
@@ -243,3 +251,11 @@ def ms_dir(ms_id: str) -> Path:
     d = DATA / ms_id
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+MANUSCRIPTS["MM_103"] = {
+    "images": DATA / "MM_103",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+    "tei": TRAINING / "midf" / "MM_103.xml",
+}
