@@ -21,6 +21,28 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
+
+# Enable per-glyph fallback so Devanagari labels render instead of showing warning boxes.
+_FONT_FAMILIES = ['DejaVu Sans']
+_DEV_FONTS = [
+    '/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc',
+    '/System/Library/Fonts/Kohinoor.ttc',
+    '/System/Library/Fonts/Supplemental/DevanagariMT.ttc',
+]
+from matplotlib import font_manager as _fm
+_have_dev = False
+for _fp in _DEV_FONTS:
+    if os.path.exists(_fp):
+        try:
+            _fm.fontManager.addfont(_fp)
+            _name = _fm.FontProperties(fname=_fp).get_name()
+            if _name not in _FONT_FAMILIES:
+                _FONT_FAMILIES.append(_name)
+            _have_dev = True
+            break
+        except Exception:
+            pass
+plt.rcParams['font.family'] = _FONT_FAMILIES
 from collections import defaultdict
 
 
@@ -32,12 +54,12 @@ MS_CONFIG = {
     # --- MM manuscripts ---
     'MM_104': {
         'type': 'mm',
-        'folio_order': ['1r', '1v', '2r', '2v', '3r', '3v', '4r', '4v', '5r', '5v'],
+        'folio_order': ['pg02', 'pg03', 'pg04', 'pg05', 'pg06', 'pg07', 'pg08', 'pg09', 'pg10', 'pg11'],
         'draft_dir': 'drafts',
         'draft_folio_map': {
-            '1r': '1r.txt', '1v': '1v.txt', '2r': '2r.txt', '2v': '2v.txt',
-            '3r': '3r.txt', '3v': '3v.txt', '4r': '4r.txt', '4v': '4v.txt',
-            '5r': '5r.txt', '5v': '5v.txt',
+            'pg02': 'pg02.txt', 'pg03': 'pg03.txt', 'pg04': 'pg04.txt', 'pg05': 'pg05.txt',
+            'pg06': 'pg06.txt', 'pg07': 'pg07.txt', 'pg08': 'pg08.txt', 'pg09': 'pg09.txt',
+            'pg10': 'pg10.txt', 'pg11': 'pg11.txt',
         },
         'gt_key': 'page',
         'gt_line_key': 'n',
@@ -45,9 +67,12 @@ MS_CONFIG = {
     },
     'MM_103': {
         'type': 'mm',
-        'folio_order': ['1r', '1v', '2r', '2v', '3r', '3v', '4r', '4v', '5r', '5v', '6r', '6v', '7r', '7v', '8r', '8v', '9r', '9v', '10r', '10v', '11r', '11v', '12r', '12v', '13r', '13v', '14r', '14v', '15r', '15v', '16r', '16v', '17r', '17v', '18r', '18v', '19r', '19v', '20r', '20v', '21r', '21v', '22r', '22v', '23r', '23v', '24r', '24v', '25r', '25v', '26r', '26v', '27r', '27v', '28r', '28v', '29r', '29v', '30r', '30v', '31r', '31v', '32r', '32v', '33r', '33v', '34r', '34v', '35r', '35v', '36r', '36v', '37r', '37v', '38r', '38v', '39r', '39v', '40r', '40v', '41r', '41v', '42r', '42v', '43r', '43v', '44v'],
+        'folio_order': ['pg03', 'pg04', 'pg05', 'pg06', 'pg07'],
         'draft_dir': 'drafts',
-        'draft_folio_map': {'1r': 'pg01.txt', '1v': 'pg02.txt', '2r': 'pg03.txt', '2v': 'pg04.txt', '3r': 'pg05.txt', '3v': 'pg06.txt', '4r': 'pg07.txt', '4v': 'pg08.txt', '5r': 'pg09.txt', '5v': 'pg10.txt', '6r': 'pg11.txt', '6v': 'pg12.txt', '7r': 'pg13.txt', '7v': 'pg14.txt', '8r': 'pg15.txt', '8v': 'pg16.txt', '9r': 'pg17.txt', '9v': 'pg18.txt', '10r': 'pg19.txt', '10v': 'pg20.txt', '11r': 'pg21.txt', '11v': 'pg22.txt', '12r': 'pg23.txt', '12v': 'pg24.txt', '13r': 'pg25.txt', '13v': 'pg26.txt', '14r': 'pg27.txt', '14v': 'pg28.txt', '15r': 'pg29.txt', '15v': 'pg30.txt', '16r': 'pg31.txt', '16v': 'pg32.txt', '17r': 'pg33.txt', '17v': 'pg34.txt', '18r': 'pg35.txt', '18v': 'pg36.txt', '19r': 'pg37.txt', '19v': 'pg38.txt', '20r': 'pg39.txt', '20v': 'pg40.txt', '21r': 'pg41.txt', '21v': 'pg42.txt', '22r': 'pg43.txt', '22v': 'pg44.txt', '23r': 'pg45.txt', '23v': 'pg46.txt', '24r': 'pg47.txt', '24v': 'pg48.txt', '25r': 'pg49.txt', '25v': 'pg50.txt', '26r': 'pg51.txt', '26v': 'pg52.txt', '27r': 'pg53.txt', '27v': 'pg54.txt', '28r': 'pg55.txt', '28v': 'pg56.txt', '29r': 'pg57.txt', '29v': 'pg58.txt', '30r': 'pg59.txt', '30v': 'pg60.txt', '31r': 'pg61.txt', '31v': 'pg62.txt', '32r': 'pg63.txt', '32v': 'pg64.txt', '33r': 'pg65.txt', '33v': 'pg66.txt', '34r': 'pg67.txt', '34v': 'pg68.txt', '35r': 'pg69.txt', '35v': 'pg70.txt', '36r': 'pg71.txt', '36v': 'pg72.txt', '37r': 'pg73.txt', '37v': 'pg74.txt', '38r': 'pg75.txt', '38v': 'pg76.txt', '39r': 'pg77.txt', '39v': 'pg78.txt', '40r': 'pg79.txt', '40v': 'pg80.txt', '41r': 'pg81.txt', '41v': 'pg82.txt', '42r': 'pg83.txt', '42v': 'pg84.txt', '43r': 'pg85.txt', '43v': 'pg86.txt', '44r': 'pg87.txt'},
+        'draft_folio_map': {
+            'pg03': 'pg03.txt', 'pg04': 'pg04.txt', 'pg05': 'pg05.txt',
+            'pg06': 'pg06.txt', 'pg07': 'pg07.txt',
+        },
         'gt_key': 'page',
         'gt_line_key': 'n',
         'gt_text_key': 'text',
@@ -145,13 +170,77 @@ MS_CONFIG = {
         'gt_line_key': 'n',
         'gt_text_key': 'text',
     },
+
+    # --- additional sharada15 manuscripts ---
+    'MB_00644': {
+        'type': 'other',
+        'folio_order': ['0001_1', '0001_2', '0002_1', '0002_2', '0003_1', '0003_2', '0004_1', '0004_2', '0005_1', '0005_2', '0006_1', '0006_2', '0007_1', '0007_2', '0008_1', '0008_2', '0009_1', '0009_2', '0010_1', '0010_2', '0011_1'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'0001_1': '000644_00001_1.txt', '0001_2': '000644_00001_2.txt', '0002_1': '000644_00002_1.txt', '0002_2': '000644_00002_2.txt', '0003_1': '000644_00003_1.txt', '0003_2': '000644_00003_2.txt', '0004_1': '000644_00004_1.txt', '0004_2': '000644_00004_2.txt', '0005_1': '000644_00005_1.txt', '0005_2': '000644_00005_2.txt', '0006_1': '000644_00006_1.txt', '0006_2': '000644_00006_2.txt', '0007_1': '000644_00007_1.txt', '0007_2': '000644_00007_2.txt', '0008_1': '000644_00008_1.txt', '0008_2': '000644_00008_2.txt', '0009_1': '000644_00009_1.txt', '0009_2': '000644_00009_2.txt', '0010_1': '000644_00010_1.txt', '0010_2': '000644_00010_2.txt', '0011_1': '000644_00011_1.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
+
+    'MM_101': {
+        'type': 'other',
+        'folio_order': ['pg02', 'pg03', 'pg04', 'pg05', 'pg06', 'pg07', 'pg08', 'pg09', 'pg10'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'pg02': 'pg02.txt', 'pg03': 'pg03.txt', 'pg04': 'pg04.txt', 'pg05': 'pg05.txt', 'pg06': 'pg06.txt', 'pg07': 'pg07.txt', 'pg08': 'pg08.txt', 'pg09': 'pg09.txt', 'pg10': 'pg10.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
+
+    'RTJ_3887': {
+        'type': 'other',
+        'folio_order': ['0001_1', '0001_2', '0002_1', '0002_2', '0003_1', '0003_2', '0004_1', '0004_2', '0005_1', '0005_2', '0006_1', '0006_2', '0007_1', '0007_2', '0008_1', '0008_2', '0009_1', '0009_2', '0010_1', '0010_2', '0011_1', '0011_2', '0012_1', '0012_2', '0013_1', '0013_2', '0014_1', '0014_2', '0015_1', '0015_2', '0016_1', '0016_2', '0017_1', '0017_2', '0018_1', '0018_2', '0019_1', '0019_2', '0020_1', '0020_2', '0021_1', '0021_2', '0022_1', '0022_2', '0023_1', '0023_2', '0024_1', '0024_2', '0025_1', '0025_2'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'0001_1': '003887_00001_1.txt', '0001_2': '003887_00001_2.txt', '0002_1': '003887_00002_1.txt', '0002_2': '003887_00002_2.txt', '0003_1': '003887_00003_1.txt', '0003_2': '003887_00003_2.txt', '0004_1': '003887_00004_1.txt', '0004_2': '003887_00004_2.txt', '0005_1': '003887_00005_1.txt', '0005_2': '003887_00005_2.txt', '0006_1': '003887_00006_1.txt', '0006_2': '003887_00006_2.txt', '0007_1': '003887_00007_1.txt', '0007_2': '003887_00007_2.txt', '0008_1': '003887_00008_1.txt', '0008_2': '003887_00008_2.txt', '0009_1': '003887_00009_1.txt', '0009_2': '003887_00009_2.txt', '0010_1': '003887_00010_1.txt', '0010_2': '003887_00010_2.txt', '0011_1': '003887_00011_1.txt', '0011_2': '003887_00011_2.txt', '0012_1': '003887_00012_1.txt', '0012_2': '003887_00012_2.txt', '0013_1': '003887_00013_1.txt', '0013_2': '003887_00013_2.txt', '0014_1': '003887_00014_1.txt', '0014_2': '003887_00014_2.txt', '0015_1': '003887_00015_1.txt', '0015_2': '003887_00015_2.txt', '0016_1': '003887_00016_1.txt', '0016_2': '003887_00016_2.txt', '0017_1': '003887_00017_1.txt', '0017_2': '003887_00017_2.txt', '0018_1': '003887_00018_1.txt', '0018_2': '003887_00018_2.txt', '0019_1': '003887_00019_1.txt', '0019_2': '003887_00019_2.txt', '0020_1': '003887_00020_1.txt', '0020_2': '003887_00020_2.txt', '0021_1': '003887_00021_1.txt', '0021_2': '003887_00021_2.txt', '0022_1': '003887_00022_1.txt', '0022_2': '003887_00022_2.txt', '0023_1': '003887_00023_1.txt', '0023_2': '003887_00023_2.txt', '0024_1': '003887_00024_1.txt', '0024_2': '003887_00024_2.txt', '0025_1': '003887_00025_1.txt', '0025_2': '003887_00025_2.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
+
+    'SK_201': {
+        'type': 'other',
+        'folio_order': ['7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '76', '77', '78', '79', '80', '81', '82', '83', '84', '85', '90', '91', '92', '93'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'7': 'pg07.txt', '8': 'pg08.txt', '9': 'pg09.txt', '10': 'pg10.txt', '11': 'pg11.txt', '12': 'pg12.txt', '13': 'pg13.txt', '14': 'pg14.txt', '15': 'pg15.txt', '16': 'pg16.txt', '17': 'pg17.txt', '18': 'pg18.txt', '19': 'pg19.txt', '20': 'pg20.txt', '21': 'pg21.txt', '22': 'pg22.txt', '23': 'pg23.txt', '24': 'pg24.txt', '25': 'pg25.txt', '26': 'pg26.txt', '27': 'pg27.txt', '28': 'pg28.txt', '29': 'pg29.txt', '30': 'pg30.txt', '31': 'pg31.txt', '32': 'pg32.txt', '33': 'pg33.txt', '34': 'pg34.txt', '35': 'pg35.txt', '36': 'pg36.txt', '37': 'pg37.txt', '38': 'pg38.txt', '39': 'pg39.txt', '40': 'pg40.txt', '41': 'pg41.txt', '42': 'pg42.txt', '43': 'pg43.txt', '44': 'pg44.txt', '45': 'pg45.txt', '46': 'pg46.txt', '47': 'pg47.txt', '48': 'pg48.txt', '49': 'pg49.txt', '50': 'pg50.txt', '51': 'pg51.txt', '52': 'pg52.txt', '53': 'pg53.txt', '54': 'pg54.txt', '55': 'pg55.txt', '56': 'pg56.txt', '57': 'pg57.txt', '58': 'pg58.txt', '59': 'pg59.txt', '60': 'pg60.txt', '61': 'pg61.txt', '62': 'pg62.txt', '63': 'pg63.txt', '64': 'pg64.txt', '65': 'pg65.txt', '66': 'pg66.txt', '67': 'pg67.txt', '68': 'pg68.txt', '69': 'pg69.txt', '70': 'pg70.txt', '71': 'pg71.txt', '72': 'pg72.txt', '76': 'pg76.txt', '77': 'pg77.txt', '78': 'pg78.txt', '79': 'pg79.txt', '80': 'pg80.txt', '81': 'pg81.txt', '82': 'pg82.txt', '83': 'pg83.txt', '84': 'pg84.txt', '85': 'pg85.txt', '90': 'pg90.txt', '91': 'pg91.txt', '92': 'pg92.txt', '93': 'pg93.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
+
+    'SK_202': {
+        'type': 'other',
+        'folio_order': ['3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', '82', '83', '84', '85'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'3': 'pg03.txt', '4': 'pg04.txt', '5': 'pg05.txt', '6': 'pg06.txt', '7': 'pg07.txt', '8': 'pg08.txt', '9': 'pg09.txt', '10': 'pg10.txt', '11': 'pg11.txt', '12': 'pg12.txt', '13': 'pg13.txt', '14': 'pg14.txt', '15': 'pg15.txt', '16': 'pg16.txt', '17': 'pg17.txt', '18': 'pg18.txt', '19': 'pg19.txt', '20': 'pg20.txt', '21': 'pg21.txt', '22': 'pg22.txt', '23': 'pg23.txt', '24': 'pg24.txt', '25': 'pg25.txt', '26': 'pg26.txt', '27': 'pg27.txt', '28': 'pg28.txt', '29': 'pg29.txt', '30': 'pg30.txt', '31': 'pg31.txt', '32': 'pg32.txt', '33': 'pg33.txt', '34': 'pg34.txt', '35': 'pg35.txt', '36': 'pg36.txt', '37': 'pg37.txt', '38': 'pg38.txt', '39': 'pg39.txt', '40': 'pg40.txt', '41': 'pg41.txt', '42': 'pg42.txt', '43': 'pg43.txt', '44': 'pg44.txt', '45': 'pg45.txt', '46': 'pg46.txt', '47': 'pg47.txt', '48': 'pg48.txt', '49': 'pg49.txt', '50': 'pg50.txt', '51': 'pg51.txt', '52': 'pg52.txt', '53': 'pg53.txt', '54': 'pg54.txt', '55': 'pg55.txt', '56': 'pg56.txt', '57': 'pg57.txt', '58': 'pg58.txt', '59': 'pg59.txt', '60': 'pg60.txt', '61': 'pg61.txt', '62': 'pg62.txt', '63': 'pg63.txt', '64': 'pg64.txt', '65': 'pg65.txt', '66': 'pg66.txt', '67': 'pg67.txt', '68': 'pg68.txt', '69': 'pg69.txt', '70': 'pg70.txt', '71': 'pg71.txt', '72': 'pg72.txt', '73': 'pg73.txt', '74': 'pg74.txt', '75': 'pg75.txt', '76': 'pg76.txt', '77': 'pg77.txt', '78': 'pg78.txt', '79': 'pg79.txt', '80': 'pg80.txt', '81': 'pg81.txt', '82': 'pg82.txt', '83': 'pg83.txt', '84': 'pg84.txt', '85': 'pg85.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
+
+    'UPSS_72': {
+        'type': 'other',
+        'folio_order': ['pg04', 'pb05', 'pg06', 'pg07', 'pg08', 'pg09', 'pg10', 'pg11', 'pg12', 'pg13', 'pg14', 'pg15', 'pg16', 'pg17', 'pg18', 'pg19', 'pg20', 'pg21', 'pg22', 'pg23', 'pg24', 'pg27', 'pg28', 'pg29', 'pg30', 'pg31', 'pg32'],
+        'draft_dir': 'drafts',
+        'draft_folio_map': {'pg04': 'pg04.txt', 'pb05': 'pg05.txt', 'pg06': 'pg06.txt', 'pg07': 'pg07.txt', 'pg08': 'pg08.txt', 'pg09': 'pg09.txt', 'pg10': 'pg10.txt', 'pg11': 'pg11.txt', 'pg12': 'pg12.txt', 'pg13': 'pg13.txt', 'pg14': 'pg14.txt', 'pg15': 'pg15.txt', 'pg16': 'pg16.txt', 'pg17': 'pg17.txt', 'pg18': 'pg18.txt', 'pg19': 'pg19.txt', 'pg20': 'pg20.txt', 'pg21': 'pg21.txt', 'pg22': 'pg22.txt', 'pg23': 'pg23.txt', 'pg24': 'pg24.txt', 'pg27': 'pg27.txt', 'pg28': 'pg28.txt', 'pg29': 'pg29.txt', 'pg30': 'pg30.txt', 'pg31': 'pg31.txt', 'pg32': 'pg32.txt'},
+        'gt_key': 'page',
+        'gt_line_key': 'n',
+        'gt_text_key': 'text',
+    },
 }
 
 # Manuscript groups for --all
 MS_GROUPS = {
-    'mm': ['MM_104', 'MM_002'],
+    'mm': ['MM_104', 'MM_103', 'MM_002', 'MM_101'],
     'as': ['AS_001', 'AS_002', 'AS_003', 'AS_004', 'AS_005', 'AS_006', 'AS_007'],
-    'all': ['MM_104', 'MM_002', 'AS_001', 'AS_002', 'AS_003', 'AS_004', 'AS_005', 'AS_006', 'AS_007'],
+    'other': ['MB_00644', 'RTJ_3887', 'SK_201', 'SK_202', 'UPSS_72'],
+    'all': ['AS_001', 'AS_002', 'AS_003', 'AS_004', 'AS_005', 'AS_006', 'AS_007',
+            'MB_00644', 'MM_002', 'MM_101', 'MM_103', 'MM_104',
+            'RTJ_3887', 'SK_201', 'SK_202', 'UPSS_72'],
 }
 
 
@@ -416,11 +505,102 @@ def plot_distance_distribution(ms_id, folios_data, output_dir):
     return output_path
 
 
+
+# =============================================================================
+# JSON SUMMARY
+# =============================================================================
+
+def build_summary(ms_id, folios_data, threshold=0.40):
+    """Build a JSON-serializable summary of alignment quality for a manuscript."""
+    pages = []
+    all_diag = []
+    bad_pairs = []
+    total_pairs = 0
+
+    for folio, data in folios_data.items():
+        matrix = data['matrix']
+        pred_nums = data['predicted_line_nums']
+        gt_nums = data['gt_line_nums']
+        gt_texts = data['gt_texts']
+        N, M = matrix.shape
+
+        diag = []
+        row_details = []
+        for i in range(N):
+            img_num = pred_nums[i]
+            best_j = int(np.argmin(matrix[i]))
+            best_dist = float(matrix[i][best_j])
+            if i < M:
+                diag_dist = float(matrix[i][i])
+                diag.append(diag_dist)
+                all_diag.append(diag_dist)
+                total_pairs += 1
+                is_bad = diag_dist > threshold
+                if is_bad:
+                    bad_pairs.append({
+                        'manuscript': ms_id,
+                        'page': folio,
+                        'image_line': img_num,
+                        'gt_line': gt_nums[i],
+                        'diag_distance': round(diag_dist, 4),
+                        'best_gt_line': gt_nums[best_j],
+                        'best_distance': round(best_dist, 4),
+                        'predicted_text': (data.get('pred_texts') or [''] * N)[i],
+                        'gt_text': gt_texts[i],
+                        'best_gt_text': gt_texts[best_j],
+                        'likely_shift': best_j != i and best_dist < diag_dist,
+                    })
+            else:
+                diag_dist = None
+            row_details.append({
+                'image_line': img_num,
+                'gt_line': gt_nums[i] if i < M else None,
+                'diag_distance': round(diag_dist, 4) if diag_dist is not None else None,
+                'best_gt_line': gt_nums[best_j],
+                'best_distance': round(best_dist, 4),
+            })
+
+        pages.append({
+            'page': folio,
+            'num_image_lines': N,
+            'num_gt_lines': M,
+            'count_match': N == M,
+            'diag_mean': round(float(np.mean(diag)), 4) if diag else None,
+            'diag_median': round(float(np.median(diag)), 4) if diag else None,
+            'diag_max': round(float(np.max(diag)), 4) if diag else None,
+            'num_bad_diag': int(sum(1 for d in diag if d > threshold)),
+            'overall_mean': round(float(np.mean(matrix)), 4),
+            'lines': row_details,
+        })
+
+    return {
+        'manuscript': ms_id,
+        'threshold': threshold,
+        'num_pages': len(pages),
+        'total_aligned_pairs': total_pairs,
+        'num_bad_pairs': len(bad_pairs),
+        'diag_mean': round(float(np.mean(all_diag)), 4) if all_diag else None,
+        'diag_median': round(float(np.median(all_diag)), 4) if all_diag else None,
+        'pages': pages,
+        'bad_pairs': bad_pairs,
+    }
+
+
+def write_json_summary(ms_id, folios_data, output_dir, threshold=0.40):
+    """Write a per-manuscript JSON summary and return (summary, path)."""
+    os.makedirs(output_dir, exist_ok=True)
+    summary = build_summary(ms_id, folios_data, threshold)
+    path = os.path.join(output_dir, f'{ms_id}_levenshtein_summary.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    return summary, path
+
+
 # =============================================================================
 # MAIN PROCESSING
 # =============================================================================
 
-def process_manuscript(ms_id, output_base='logs'):
+def process_manuscript(ms_id, output_base='logs', threshold=0.40):
     """Process a single manuscript."""
     if ms_id not in MS_CONFIG:
         print(f"  [ERROR] No config for {ms_id}")
@@ -445,11 +625,13 @@ def process_manuscript(ms_id, output_base='logs'):
                 ms_id, folio, folio_gt, config
             )
             if matrix is not None:
+                pred_texts = extract_predicted_text(ms_id, folio, config)
                 folios_data[folio] = {
                     'matrix': matrix,
                     'predicted_line_nums': predicted_line_nums,
                     'gt_line_nums': gt_line_nums,
-                    'gt_texts': gt_texts
+                    'gt_texts': gt_texts,
+                    'pred_texts': [pred_texts.get(n, '') for n in predicted_line_nums],
                 }
                 print(f"    {folio}: {matrix.shape[0]}\u00d7{matrix.shape[1]}")
             else:
@@ -474,8 +656,12 @@ def process_manuscript(ms_id, output_base='logs'):
         path = plot_distance_distribution(ms_id, folios_data, output_dir)
         print(f"    Saved: {path}")
 
+        summary, json_path = write_json_summary(ms_id, folios_data, output_dir, threshold)
+        print(f"    Saved: {json_path}  ({summary['num_bad_pairs']} bad pairs of "
+              f"{summary['total_aligned_pairs']} aligned)")
+
         print(f"\n  Done! Plots saved to {output_dir}/")
-        return True
+        return summary
 
     except Exception as e:
         print(f"  [ERROR] {ms_id}: {e}")
@@ -501,10 +687,11 @@ def main():
     )
 
     parser.add_argument('manuscripts', nargs='*', help='Manuscript IDs to process')
-    parser.add_argument('--group', choices=['mm', 'as', 'all'], help='Process a group')
+    parser.add_argument('--group', choices=list(MS_GROUPS.keys()), help='Process a group')
     parser.add_argument('--all', action='store_true', help='Process all manuscripts')
     parser.add_argument('--list', action='store_true', help='List available manuscripts and exit')
     parser.add_argument('--output', default='logs', help='Base output directory (default: logs)')
+    parser.add_argument('--threshold', type=float, default=0.40, help='Distance threshold for flagging bad pairs (default: 0.40)')
 
     args = parser.parse_args()
 
@@ -541,12 +728,30 @@ def main():
 
     success = 0
     failed = 0
+    summaries = []
 
     for ms_id in to_process:
-        if process_manuscript(ms_id, args.output):
+        result = process_manuscript(ms_id, args.output, args.threshold)
+        if result:
             success += 1
+            summaries.append(result)
         else:
             failed += 1
+
+    # Combined JSON summary across all processed manuscripts
+    if summaries:
+        combined = {
+            'threshold': args.threshold,
+            'num_manuscripts': len(summaries),
+            'total_aligned_pairs': sum(s['total_aligned_pairs'] for s in summaries),
+            'total_bad_pairs': sum(s['num_bad_pairs'] for s in summaries),
+            'manuscripts': summaries,
+        }
+        combined_path = os.path.join(args.output, 'levenshtein_summary_all.json')
+        os.makedirs(args.output, exist_ok=True)
+        with open(combined_path, 'w', encoding='utf-8') as f:
+            json.dump(combined, f, ensure_ascii=False, indent=2)
+        print(f"\nCombined JSON summary: {combined_path}")
 
     print(f"\n{'='*60}")
     print(f"SUMMARY: {success} succeeded, {failed} failed")

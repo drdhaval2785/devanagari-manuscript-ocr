@@ -461,7 +461,7 @@ def _group_rows(dets, width, slope, min_cover):
     return rows
 
 
-def find_rows(seg, width, gray=None, pitch_hint=None, room=0.55):
+def find_rows(seg, width, gray=None, pitch_hint=None, room=0.55, commentary=True):
     """Return (rows, block, pitch, note). Each row is a list of detections, left to right; rows
     run top to bottom. `gray`, the page as a 2-D array of grey levels, lets the page itself
     be consulted when the segmenter's lines are unreliable: for the skew of the leaf, for the
@@ -550,7 +550,12 @@ def find_rows(seg, width, gray=None, pitch_hint=None, room=0.55):
     rows.sort(key=lambda r: statistics.mean(d["y"] for d in r))
     for r in rows:
         r.sort(key=lambda d: d["x0"])
-    rows, above, below = _small_hand_edges(rows, gray, bx0, bx1, pitch)
+    # A manuscript can opt out of the edge-row commentary classifier (config "keep_edge_rows": True),
+    # for pages whose ordinary top/bottom lines the classifier mistakes for a smaller hand.
+    if commentary:
+        rows, above, below = _small_hand_edges(rows, gray, bx0, bx1, pitch)
+    else:
+        above = below = 0
     for n, where in ((above, "above"), (below, "below")):
         if n:
             notes.append(f"{n} row{'s' if n > 1 else ''} in a smaller hand {where} the text left out (a commentary)")
@@ -642,7 +647,7 @@ def uneven(rows, pitch):
     return f"uneven row spacing ({min(bad):.0f}-{max(bad):.0f}px, pitch {pitch:.0f}px)" if bad else None
 
 
-def fill_edge_rows(rows, block, pitch, gray):
+def fill_edge_rows(rows, block, pitch, gray, commentary=True):
     """Kraken sometimes misses the first or the last line of a page, which the interpolation
     in find_rows cannot reach (no neighbour on one side). `gray` is the page as a 2-D array of
     grey levels. One pitch above the first row and below the last, the band is measured for
@@ -671,9 +676,10 @@ def fill_edge_rows(rows, block, pitch, gray):
             synth = [{"x0": block[0], "x1": block[1], "y": yb, "filled": True,
                       "line": {"baseline": [[block[0], yl + shift], [block[1], yr + shift]]}}]
             trial = [synth] + rows if side == "above" else rows + [synth]
-            _, top, bottom = _small_hand_edges(trial, gray, block[0], block[1], pitch)
-            if (top if side == "above" else bottom):
-                break                                   # the ink there is a commentary in a smaller hand
+            if commentary:
+                _, top, bottom = _small_hand_edges(trial, gray, block[0], block[1], pitch)
+                if (top if side == "above" else bottom):
+                    break                               # the ink there is a commentary in a smaller hand
             rows = trial
             added.append(side)
     note = ""
@@ -802,9 +808,10 @@ def align(ms_id: str, preview: int = 3, seg: str = "seg"):
         with Image.open(img_path) as im:
             size = im.size
             gray = np.asarray(im.convert("L"))
-        rows, block, pitch, note = find_rows(seg, size[0], gray)
+        keep_edges = bool(ms.get("keep_edge_rows", False))
+        rows, block, pitch, note = find_rows(seg, size[0], gray, commentary=not keep_edges)
         if len(rows) >= 3:
-            rows, edge_note = fill_edge_rows(rows, block, pitch, gray)
+            rows, edge_note = fill_edge_rows(rows, block, pitch, gray, commentary=not keep_edges)
             if edge_note:
                 note += "; " + edge_note
         keep = manual.get(image)

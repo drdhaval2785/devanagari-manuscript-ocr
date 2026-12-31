@@ -74,11 +74,12 @@ def page_rows(ms_id, image):
     with Image.open(MANUSCRIPTS[ms_id]["images"] / image) as im:
         size = im.size
         gray = np.asarray(im.convert("L"))
-    rows, block, pitch, note = find_rows(seg, size[0], gray)
+    keep_edges = bool(MANUSCRIPTS[ms_id].get("keep_edge_rows", False))
+    rows, block, pitch, note = find_rows(seg, size[0], gray, commentary=not keep_edges)
     if not rows:
         return [], block, pitch, size, note, "no text rows found"
     if len(rows) >= 3:
-        rows, edge_note = fill_edge_rows(rows, block, pitch, gray)
+        rows, edge_note = fill_edge_rows(rows, block, pitch, gray, commentary=not keep_edges)
         if edge_note:
             note += "; " + edge_note
     warn = uneven(rows, pitch)

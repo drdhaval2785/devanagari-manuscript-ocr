@@ -124,8 +124,8 @@ MANUSCRIPTS["AS_005"] = {
     "tei": TRAINING / "midf" / "AS_005.xml",
 }
 MANUSCRIPTS["MM_101"] = {
-    "images": TRAINING / "midf" / "MM_101" / "raw",
-    "image_name": _image_name_as_folio,
+    "images": DATA / "MM_101",
+    "image_name": _image_name_pg,
     "text": "midf",
     "commentary": "midf",
     "tei": TRAINING / "midf" / "MM_101.xml",
@@ -152,11 +152,15 @@ MANUSCRIPTS["MM_002"] = {
     "tei": TRAINING / "midf" / "MM_002.xml",
 }
 MANUSCRIPTS["MM_104"] = {
-    "images": TRAINING / "midf" / "MM_104" / "raw",
-    "image_name": _image_name_as_folio,
+    "images": DATA / "MM_104",
+    "image_name": _image_name_pg,
     "text": "midf",
     "commentary": "midf",
     "tei": TRAINING / "midf" / "MM_104.xml",
+    # Its ordinary top/bottom lines are shorter and written with a finer pen than the middle ones;
+    # the edge-row commentary classifier mistakes them for a smaller commentary hand, dropping
+    # genuine main-text rows on 8 of 10 pages.
+    "keep_edge_rows": True,
 }
 def _image_name_sk201(num):
     """SK_201's pages are numbered 7-95 directly: page N -> pgNN.jpg"""

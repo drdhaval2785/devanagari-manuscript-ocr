@@ -205,14 +205,32 @@ def copy_manuscript_files(ms_id: str, storage_dir: Path, target_dir: Path):
     print(f"  Copied {ms_id}.pdf and {ms_id}.xml to {target_dir}")
 
 
-def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str) -> int:
+def count_xml_folios(xml_path: Path) -> int:
+    """Number of distinct folio sides (<pb n=...>) in a TEI file, in document order."""
+    from lxml import etree
+    if not xml_path.exists():
+        return 0
+    tree = etree.parse(str(xml_path), etree.XMLParser(remove_comments=True, recover=True))
+    folios = []
+    for el in tree.iter():
+        tag = etree.QName(el).localname if isinstance(el.tag, str) else None
+        if tag == "pb":
+            n = el.get("n")
+            if n and n not in folios:
+                folios.append(n)
+    return len(folios)
+
+
+def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str, limit_pages: Optional[int] = None) -> int:
     """
     Split PDF into JPG pages from start_page onwards.
     Returns the number of pages extracted.
     
     The start_page (e.g., "pg03") indicates the pgNN name for the FIRST extracted page.
     So if start_page="pg03", the first extracted page (PDF page 3) becomes pg03.jpg,
-    the second becomes pg04.jpg, etc.
+    the second becomes pg04.jpg, etc.  limit_pages, when given, stops after that many
+    pages (normally the number of transcribed folios in the XML) instead of extracting
+    the rest of a long PDF.
     """
     pdf_path = ms_dir / f"{ms_id}.pdf"
     if not pdf_path.exists():
@@ -236,36 +254,37 @@ def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str) -> int:
     if total_pages == 0:
         raise RuntimeError(f"Could not determine page count for {pdf_path}")
     
-    print(f"  PDF has {total_pages} pages, extracting from PDF page {pdf_start_page} as pg{start_pg_num:02d}.jpg")
+    end_page = total_pages
+    if limit_pages is not None and limit_pages > 0:
+        end_page = min(end_page, pdf_start_page + limit_pages - 1)
+    print(f"  PDF has {total_pages} pages, extracting PDF pages {pdf_start_page}-{end_page} as pg{start_pg_num:02d}.jpg upwards")
     
     # Extract pages using pdftoppm
     out_prefix = ms_dir / ms_id
     subprocess.run([
-        "pdftoppm", "-jpeg", 
+        "pdftoppm", "-jpeg",
+        "-r", "200",          # same 200 dpi the manuscript line data is cut from; at the
+                              # 150 dpi default tseg missed/fragmented MM_104's bottom line
         "-f", str(pdf_start_page),
-        "-l", str(total_pages),
+        "-l", str(end_page),
         str(pdf_path), str(out_prefix)
     ], check=True)
     
-    # Rename to pgNN.jpg format starting from start_pg_num
-    # pdftoppm outputs files like {prefix}-03.jpg, {prefix}-04.jpg (2-digit zero-padded)
+    # Rename to pgNN.jpg format starting from start_pg_num.
+    # pdftoppm pads page numbers to the width of the PDF's last page number
+    # (e.g. -002 for a 106-page PDF, -02 for a 19-page PDF), so match any width.
     extracted = 0
-    for i in range(pdf_start_page, total_pages + 1):
-        # pdftoppm uses 2-digit zero-padded page numbers
-        src = ms_dir / f"{ms_id}-{i:02d}.jpg"
-        if src.exists():
+    for i in range(pdf_start_page, end_page + 1):
+        matches = [p for p in ms_dir.glob(f"{ms_id}-*.jpg")
+                   if re.fullmatch(rf"{re.escape(ms_id)}-0*{i}\.jpg", p.name)]
+        if matches:
+            src = sorted(matches)[0]
             page_num = start_pg_num + (i - pdf_start_page)
             dst = ms_dir / f"pg{page_num:02d}.jpg"
+            if dst.exists():
+                dst.unlink()
             src.rename(dst)
             extracted += 1
-        else:
-            # Try without zero-padding as fallback
-            src = ms_dir / f"{ms_id}-{i}.jpg"
-            if src.exists():
-                page_num = start_pg_num + (i - pdf_start_page)
-                dst = ms_dir / f"pg{page_num:02d}.jpg"
-                src.rename(dst)
-                extracted += 1
     
     end_pg = start_pg_num + extracted - 1
     print(f"  Extracted {extracted} pages as pg{start_pg_num:02d}.jpg .. pg{end_pg:02d}.jpg")
@@ -699,6 +718,10 @@ def run_alignment_for_training(ms_id: str, ms_dir: Path, segmenter: str = "seg_t
             print(f"    {page}: no rows found, skipping")
             continue
         
+        # Pair row index with GT line number, sorted top-to-bottom so line images keep page order.
+        pairs = sorted(zip(row_indices, gt_line_nums), key=lambda t: t[0])
+        row_indices = [p[0] for p in pairs]
+        gt_line_nums = [p[1] for p in pairs]
         # Select only the mapped rows (row_indices maps to merged_rows positions)
         # Keep both the row index (for sourcing prediction image) and the row data
         mapped_rows = [(i, merged_rows[i]) for i in row_indices if i < len(merged_rows)]
@@ -773,12 +796,12 @@ def run_alignment_for_training(ms_id: str, ms_dir: Path, segmenter: str = "seg_t
             else:
                 split = "train"
             
-            # Copy line image (destination uses sequential line_idx)
-            line_filename = f"{page}_{line_idx+1:02d}.png"
+            # Copy line image, numbered by GT line number so names match data files
+            line_filename = f"{page}_{gt_line_num:02d}.png"
             shutil.copy2(pred_line_path, lines_dir / split / line_filename)
             
             # Save ground truth text file (required by recognizer.load_split)
-            gt_filename = f"{page}_{line_idx+1:02d}.gt.txt"
+            gt_filename = f"{page}_{gt_line_num:02d}.gt.txt"
             (lines_dir / split / gt_filename).write_text(text, encoding="utf-8")
             
             preview_rows.append((baseline, outline))
@@ -1148,9 +1171,10 @@ Examples:
         print(f"\n[1/10] Copying manuscript files...")
         copy_manuscript_files(ms_id, storage_dir, ms_dir)
         
-        # Step 2: Split PDF to JPG
+        # Step 2: Split PDF to JPG (only the pages the XML transcribes)
         print(f"\n[2/10] Splitting PDF to JPG pages...")
-        num_pages = split_pdf_to_jpg(ms_id, ms_dir, start_page)
+        n_folios = count_xml_folios(ms_dir / f"{ms_id}.xml")
+        num_pages = split_pdf_to_jpg(ms_id, ms_dir, start_page, limit_pages=n_folios or None)
         if num_pages == 0:
             print(f"  ERROR: No pages extracted, skipping {ms_id}")
             continue
@@ -1198,8 +1222,9 @@ Examples:
         print(f"\n[10/10] Updating plot_levenshtein_unified.py config...")
         update_plot_config(ms_id, num_pages)
         
-        # Add to list for pooled training
-        all_ms_ids.append(ms_id)
+        # Add to list for pooled training (do not duplicate an ID already in the base model list)
+        if ms_id not in all_ms_ids:
+            all_ms_ids.append(ms_id)
         
         print(f"\nCompleted processing {ms_id}")
     

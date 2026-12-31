@@ -11,6 +11,7 @@ only confidently mapped lines.
 """
 
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional, Any
@@ -25,7 +26,11 @@ def levenshtein_distance(s1: str, s2: str) -> int:
 
 
 def normalize_distance(s1: str, s2: str) -> float:
-    """Compute normalized Levenshtein distance (0-1, where 1 = completely different)."""
+    """Compute normalized Levenshtein distance (0-1, where 1 = completely different).
+    Whitespace is ignored: GT text is stored without spaces while the recogniser (with its
+    word-spacing LM) writes spaces, so counting them would inflate genuine line matches."""
+    s1 = re.sub(r"\s+", "", s1)
+    s2 = re.sub(r"\s+", "", s2)
     dist = levenshtein_distance(s1, s2)
     max_len = max(len(s1), len(s2))
     return dist / max_len if max_len > 0 else 0.0
