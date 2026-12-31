@@ -1,0 +1,488 @@
+{
+  "train": [
+    {
+      "image": "1r_03.png",
+      "gt_text": "जन्मार्जितपापसञ्चयं हरत्यशेषं स्मृतिमात्रमेव यः",
+      "folio": "1r",
+      "image_num": 3,
+      "gt_line": 3,
+      "levenshtein_distance": 0.06382978723404255
+    },
+    {
+      "image": "1r_06.png",
+      "gt_text": "ष्ठिरः ॥ किं जपन्पुरुषो मुच्येद्यमलोकैकशास",
+      "folio": "1r",
+      "image_num": 6,
+      "gt_line": 6,
+      "levenshtein_distance": 0.11904761904761904
+    },
+    {
+      "image": "1r_02.png",
+      "gt_text": "नरो नराणां प्रसहृचौरः कथितः पृथिव्याम् ॥ अनेक",
+      "folio": "1r",
+      "image_num": 2,
+      "gt_line": 2,
+      "levenshtein_distance": 0.15555555555555556
+    },
+    {
+      "image": "1r_05.png",
+      "gt_text": "र्यपृच्छत धर्मात्मा पाण्डुपुत्रो युधिष्ठिरः ॥ ॥ युधि",
+      "folio": "1r",
+      "image_num": 5,
+      "gt_line": 5,
+      "levenshtein_distance": 0.19230769230769232
+    },
+    {
+      "image": "1r_07.png",
+      "gt_text": "नात् ॥ तन्मे कथय देवेश तव भक्तस्य केशव ॥॥ श्रीभ",
+      "folio": "1r",
+      "image_num": 7,
+      "gt_line": 7,
+      "levenshtein_distance": 0.2127659574468085
+    },
+    {
+      "image": "1r_04.png",
+      "gt_text": "ॐ नारायणं जगद्बीजं पुराणं पुरुषोत्तमम् ॥ प",
+      "folio": "1r",
+      "image_num": 4,
+      "gt_line": 4,
+      "levenshtein_distance": 0.23809523809523808
+    },
+    {
+      "image": "1r_01.png",
+      "gt_text": "ॐ नमो नारायणाय ॥॥॥॥ ॐ नारायणो नाम",
+      "folio": "1r",
+      "image_num": 1,
+      "gt_line": 1,
+      "levenshtein_distance": 0.3333333333333333
+    },
+    {
+      "image": "1v_04.png",
+      "gt_text": "त जगत्पते ॥ नमस्ते सर्वलोकेश महापुरुषपूर्वज",
+      "folio": "1v",
+      "image_num": 4,
+      "gt_line": 5,
+      "levenshtein_distance": 0.11627906976744186
+    },
+    {
+      "image": "1v_02.png",
+      "gt_text": "रात्मन्नमस्तेस्तु ऋग्यजुस्सामरूपिणे ॥ यज्ञात्मने नम",
+      "folio": "1v",
+      "image_num": 2,
+      "gt_line": 3,
+      "levenshtein_distance": 0.11764705882352941
+    },
+    {
+      "image": "1v_03.png",
+      "gt_text": "स्ते स्तु सर्वशास्त्रात्मने नमः ॥ भूतभव्यभवन्नाथ महाभू",
+      "folio": "1v",
+      "image_num": 3,
+      "gt_line": 4,
+      "levenshtein_distance": 0.12962962962962962
+    },
+    {
+      "image": "1v_05.png",
+      "gt_text": "नमो मत्स्याय कूर्माय मूलप्रकृतये नमः ॥ नमो यज्ञ",
+      "folio": "1v",
+      "image_num": 5,
+      "gt_line": 6,
+      "levenshtein_distance": 0.1702127659574468
+    },
+    {
+      "image": "1v_06.png",
+      "gt_text": "वराहाय नरसिंहाय वै नमः ॥ त्रिविक्रमाय रामाय",
+      "folio": "1v",
+      "image_num": 6,
+      "gt_line": 7,
+      "levenshtein_distance": 0.20930232558139536
+    },
+    {
+      "image": "1v_01.png",
+      "gt_text": "न ॥ अहं ते कथयिष्यामि नरकोत्तारणं स्तवम् ॥ ॐका",
+      "folio": "1v",
+      "image_num": 1,
+      "gt_line": 2,
+      "levenshtein_distance": 0.21739130434782608
+    },
+    {
+      "image": "2r_06.png",
+      "gt_text": "नां हेतुभूताय ते नमः ॥ ब्रह्मणे वायुरूपाय रुद्ररू",
+      "folio": "2r",
+      "image_num": 6,
+      "gt_line": 6,
+      "levenshtein_distance": 0.14285714285714285
+    },
+    {
+      "image": "2r_02.png",
+      "gt_text": "स्थायाक्षराय च ॥ अनन्तायाच्युतायापि जामदग्न्या",
+      "folio": "2r",
+      "image_num": 2,
+      "gt_line": 2,
+      "levenshtein_distance": 0.15217391304347827
+    },
+    {
+      "image": "2r_04.png",
+      "gt_text": "रामाय विश्वरूपाय वासुदेवाय ते नमः ॥ पीताम्बरा",
+      "folio": "2r",
+      "image_num": 4,
+      "gt_line": 4,
+      "levenshtein_distance": 0.15555555555555556
+    },
+    {
+      "image": "2r_05.png",
+      "gt_text": "य देवाय युगवर्णाय ते नमः ॥ स्थित्युत्पत्तिविनाशा",
+      "folio": "2r",
+      "image_num": 5,
+      "gt_line": 5,
+      "levenshtein_distance": 0.1875
+    },
+    {
+      "image": "2r_03.png",
+      "gt_text": "य वै नमः ॥ मधुकैटभनाशाय शङ्कराय नमो नमः",
+      "folio": "2r",
+      "image_num": 3,
+      "gt_line": 3,
+      "levenshtein_distance": 0.20512820512820512
+    },
+    {
+      "image": "2r_01.png",
+      "gt_text": "वैकुण्ठाय नराय च ॥ नमो स्त्वश्वमुखायापि कूट",
+      "folio": "2r",
+      "image_num": 1,
+      "gt_line": 1,
+      "levenshtein_distance": 0.23255813953488372
+    },
+    {
+      "image": "2v_03.png",
+      "gt_text": "वाय हृतसीश्यामरूपिणे ॥ प्रसीद मम दीनस्य भ",
+      "folio": "2v",
+      "image_num": 3,
+      "gt_line": 3,
+      "levenshtein_distance": 0.14634146341463414
+    },
+    {
+      "image": "2v_04.png",
+      "gt_text": "क्तियुक्तस्य माधव ॥ रौरवान्नरकाद्घोरात्पाहि मां भक्तव",
+      "folio": "2v",
+      "image_num": 4,
+      "gt_line": 4,
+      "levenshtein_distance": 0.1509433962264151
+    },
+    {
+      "image": "2v_01.png",
+      "gt_text": "नमः ॥ परमेश्वररूपाय नमः श्रीवत्सधारिणे ॥ बिभ्र",
+      "folio": "2v",
+      "image_num": 1,
+      "gt_line": 1,
+      "levenshtein_distance": 0.15217391304347827
+    },
+    {
+      "image": "2v_02.png",
+      "gt_text": "त्सरस्वतीवक्त्रे सर्वज्ञोसि नमेस्तु ते ॥ लक्ष्मीप्रियाय दे",
+      "folio": "2v",
+      "image_num": 2,
+      "gt_line": 2,
+      "levenshtein_distance": 0.1724137931034483
+    },
+    {
+      "image": "2v_07.png",
+      "gt_text": "त्यन्ते मनुष्या यत्र वृक्षवत् ॥ देशात्तस्माज्जगत्नाथशर",
+      "folio": "2v",
+      "image_num": 7,
+      "gt_line": 7,
+      "levenshtein_distance": 0.2222222222222222
+    },
+    {
+      "image": "2v_05.png",
+      "gt_text": "त्सल ॥ असिपत्त्रवनात्पाहि शङ्खचक्रगदाधर ॥ कुम्भी",
+      "folio": "2v",
+      "image_num": 5,
+      "gt_line": 5,
+      "levenshtein_distance": 0.22916666666666666
+    },
+    {
+      "image": "2v_06.png",
+      "gt_text": "पाकान्महादेव पाहि मां करुणानिधे ॥ क्रकचे न तु पा",
+      "folio": "2v",
+      "image_num": 6,
+      "gt_line": 6,
+      "levenshtein_distance": 0.22916666666666666
+    },
+    {
+      "image": "3r_01.png",
+      "gt_text": "णागतवत्सल ॥ महाभयात्प्रभो तस्मात्पाहि मं क्लेश",
+      "folio": "3r",
+      "image_num": 1,
+      "gt_line": 1,
+      "levenshtein_distance": 0.13043478260869565
+    },
+    {
+      "image": "3r_03.png",
+      "gt_text": "सूच्यागारादम्भरीषात्पाहि मां मधुसूदन ॥ असृक्केशा",
+      "folio": "3r",
+      "image_num": 3,
+      "gt_line": 3,
+      "levenshtein_distance": 0.14583333333333334
+    },
+    {
+      "image": "3r_04.png",
+      "gt_text": "स्थिवाहिन्या वैतरण्यश्चतुर्भुज ॥ पाहि मां कर्मसा",
+      "folio": "3r",
+      "image_num": 4,
+      "gt_line": 4,
+      "levenshtein_distance": 0.14583333333333334
+    },
+    {
+      "image": "3r_06.png",
+      "gt_text": "मां गरुडध्वज ॥ शस्त्रकण्ठकसंबद्धशल्मल्यायसमु",
+      "folio": "3r",
+      "image_num": 6,
+      "gt_line": 6,
+      "levenshtein_distance": 0.1590909090909091
+    },
+    {
+      "image": "3r_02.png",
+      "gt_text": "नाशन ॥ अवीचेᳵकालसूत्राश्च पाहि मां दुःखनाशन",
+      "folio": "3r",
+      "image_num": 2,
+      "gt_line": 2,
+      "levenshtein_distance": 0.18604651162790697
+    },
+    {
+      "image": "3r_05.png",
+      "gt_text": "क्षिंस्त्वं शरणागतवत्सल ॥ तप्तदालुकदेशाच्च पाहि",
+      "folio": "3r",
+      "image_num": 5,
+      "gt_line": 5,
+      "levenshtein_distance": 0.23404255319148937
+    },
+    {
+      "image": "3v_06.png",
+      "gt_text": "गतस्यापि भक्तिर्मे त्वयि केशव ॥ अचला स्याद्यथा",
+      "folio": "3v",
+      "image_num": 6,
+      "gt_line": 6,
+      "levenshtein_distance": 0.13043478260869565
+    },
+    {
+      "image": "3v_03.png",
+      "gt_text": "यमलोके प्रतिष्ठिताः ॥ तेभ्योपि रक्ष मां नाथ शरणा",
+      "folio": "3v",
+      "image_num": 3,
+      "gt_line": 3,
+      "levenshtein_distance": 0.14583333333333334
+    },
+    {
+      "image": "3v_05.png",
+      "gt_text": "तेभ्योपि रक्ष मां हंस नमस्तेस्तु सहस्रशः ॥ तिर्यग्योनि",
+      "folio": "3v",
+      "image_num": 5,
+      "gt_line": 5,
+      "levenshtein_distance": 0.16666666666666666
+    },
+    {
+      "image": "3v_04.png",
+      "gt_text": "गतरक्षक ॥ सारमेयैश्च खाद्यन्ते याम्ये वर्त्मनि मानवाः",
+      "folio": "3v",
+      "image_num": 4,
+      "gt_line": 4,
+      "levenshtein_distance": 0.16981132075471697
+    },
+    {
+      "image": "3v_01.png",
+      "gt_text": "इक्षुपीडनकैर्यन्त्रैः ॥ पीड्यन्ते यत्र मानवाः ॥ देशान्तस्मा",
+      "folio": "3v",
+      "image_num": 1,
+      "gt_line": 1,
+      "levenshtein_distance": 0.1864406779661017
+    },
+    {
+      "image": "3v_02.png",
+      "gt_text": "ज्जगन्नाथ पाहि मां दुःखनाशन ॥ अन्ये च नरका घोरा",
+      "folio": "3v",
+      "image_num": 2,
+      "gt_line": 2,
+      "levenshtein_distance": 0.2765957446808511
+    }
+  ],
+  "val": [
+    {
+      "image": "4r_04.png",
+      "gt_text": "महात्मन्पाहि मां भक्तं वासुदेव प्रसीद मे ॥ इति स्त",
+      "folio": "4r",
+      "image_num": 4,
+      "gt_line": 5,
+      "levenshtein_distance": 0.16
+    },
+    {
+      "image": "4r_05.png",
+      "gt_text": "वन्नरो राजन्सदा नारायणं प्रभुम् ॥ यमलोकं न प",
+      "folio": "4r",
+      "image_num": 5,
+      "gt_line": 6,
+      "levenshtein_distance": 0.18181818181818182
+    },
+    {
+      "image": "4r_02.png",
+      "gt_text": "स्यऽखिलं जगत् ॥ तुभ्यं तथा नमस्तेभ्यो देशेभ्यो मां स",
+      "folio": "4r",
+      "image_num": 2,
+      "gt_line": 3,
+      "levenshtein_distance": 0.19230769230769232
+    },
+    {
+      "image": "4r_01.png",
+      "gt_text": "स सर्वज्ञ सर्वतोमुख ॥ नमस्ते सर्वे देव त्वं यथा पा",
+      "folio": "4r",
+      "image_num": 1,
+      "gt_line": 2,
+      "levenshtein_distance": 0.2
+    },
+    {
+      "image": "4r_03.png",
+      "gt_text": "मुद्धर ॥ कृष्णाच्युत हृषीकेश सर्वदेवेश केशव ॥",
+      "folio": "4r",
+      "image_num": 3,
+      "gt_line": 4,
+      "levenshtein_distance": 0.2
+    },
+    {
+      "image": "4v_05.png",
+      "gt_text": "इति नरकोत्तारणस्तोत्रं समाप्तम् ॥॥॥",
+      "folio": "4v",
+      "image_num": 5,
+      "gt_line": 6,
+      "levenshtein_distance": 0.08571428571428572
+    },
+    {
+      "image": "4v_01.png",
+      "gt_text": "किल्विषैः ॥ आयुरारोग्यमैश्वर्यं प्राप्नोति परमां श्रिय",
+      "folio": "4v",
+      "image_num": 1,
+      "gt_line": 2,
+      "levenshtein_distance": 0.09259259259259259
+    },
+    {
+      "image": "4v_03.png",
+      "gt_text": "नरकोत्तारणं स्तोत्रं यः पठिष्यति मानवः ॥ स गच्छे",
+      "folio": "4v",
+      "image_num": 3,
+      "gt_line": 4,
+      "levenshtein_distance": 0.16666666666666666
+    },
+    {
+      "image": "4v_02.png",
+      "gt_text": "म् ॥ अन्ते सायुज्यमाप्नोति तद्विष्णोः परमं पदम् ।",
+      "folio": "4v",
+      "image_num": 2,
+      "gt_line": 3,
+      "levenshtein_distance": 0.20408163265306123
+    },
+    {
+      "image": "4v_04.png",
+      "gt_text": "त्परमं स्थानं यत्र देवस्स केशवः ॥॥॥॥",
+      "folio": "4v",
+      "image_num": 4,
+      "gt_line": 5,
+      "levenshtein_distance": 0.2222222222222222
+    }
+  ],
+  "test": [
+    {
+      "image": "5r_05.png",
+      "gt_text": "रायणात्प्रजापतिः प्रजायते ॥ नारायणाद्द्वादशादित्या",
+      "folio": "5r",
+      "image_num": 5,
+      "gt_line": 6,
+      "levenshtein_distance": 0.06
+    },
+    {
+      "image": "5r_03.png",
+      "gt_text": "तिरापः पृथ्वी विश्वस्य धारिणी ॥ नारायणाद्ब्रह्मा जाय",
+      "folio": "5r",
+      "image_num": 3,
+      "gt_line": 4,
+      "levenshtein_distance": 0.17307692307692307
+    },
+    {
+      "image": "5r_04.png",
+      "gt_text": "ते ॥ नारायणाद्रुद्रो जायते ॥ नारायणादिन्द्रो जायते ॥ ना",
+      "folio": "5r",
+      "image_num": 4,
+      "gt_line": 5,
+      "levenshtein_distance": 0.2
+    },
+    {
+      "image": "5r_01.png",
+      "gt_text": "षो ह वै नारायणः कामयते प्रजाः सृजेयेति ॥ नारा",
+      "folio": "5r",
+      "image_num": 1,
+      "gt_line": 2,
+      "levenshtein_distance": 0.2222222222222222
+    },
+    {
+      "image": "5r_02.png",
+      "gt_text": "यणात्प्राणो जायते ॥ मनः सर्वेन्द्रियाणि च ॥ खं वायुः ज्यो",
+      "folio": "5r",
+      "image_num": 2,
+      "gt_line": 3,
+      "levenshtein_distance": 0.24561403508771928
+    },
+    {
+      "image": "5r_06.png",
+      "gt_text": "द्रा वसवः ॥ सर्वाणि च्छन्दांसि ॥ नारायणादेव समु",
+      "folio": "5r",
+      "image_num": 6,
+      "gt_line": 7,
+      "levenshtein_distance": 0.2553191489361702
+    },
+    {
+      "image": "5v_02.png",
+      "gt_text": "ह्मा नारायणः ॥ शिवश्च नारायणः ॥ शक्रश्च नारा",
+      "folio": "5v",
+      "image_num": 2,
+      "gt_line": 3,
+      "levenshtein_distance": 0.18181818181818182
+    },
+    {
+      "image": "5v_04.png",
+      "gt_text": "श्च नारायणोऽन्तर्बहिश्च नारायणः ॥ नारायणा.",
+      "folio": "5v",
+      "image_num": 4,
+      "gt_line": 5,
+      "levenshtein_distance": 0.19047619047619047
+    },
+    {
+      "image": "5v_05.png",
+      "gt_text": "वेदं सर्वं ॥ यद्भूतं ॥ यश्च भव्यं ॥ निष्कलङ्को निरञ्जनो",
+      "folio": "5v",
+      "image_num": 5,
+      "gt_line": 6,
+      "levenshtein_distance": 0.21818181818181817
+    },
+    {
+      "image": "5v_06.png",
+      "gt_text": "निर्विकल्पो॥ निराकारो ॥ निराधारो॥ निराख्यातः ॥ शद्धो दे",
+      "folio": "5v",
+      "image_num": 6,
+      "gt_line": 7,
+      "levenshtein_distance": 0.21818181818181817
+    },
+    {
+      "image": "5v_01.png",
+      "gt_text": "अथ पुरुषो ह वै नित्यो नारायणे ॥ रुद्रो नारायणो ॥ ब्र",
+      "folio": "5v",
+      "image_num": 1,
+      "gt_line": 2,
+      "levenshtein_distance": 0.2692307692307692
+    },
+    {
+      "image": "5v_03.png",
+      "gt_text": "यणः ॥ अधश्च नारायण ॥ ऊर्ध्वं च नारायणो ॥ दिश",
+      "folio": "5v",
+      "image_num": 3,
+      "gt_line": 4,
+      "levenshtein_distance": 0.3181818181818182
+    }
+  ]
+}

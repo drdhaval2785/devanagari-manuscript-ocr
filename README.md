@@ -80,6 +80,46 @@ overrides): 4.4 s a page, no swap. The GPU's lines are within a pixel or so of t
 | 3 | `.venv/bin/python -m msocr.align LDII_85885` | Pairs found lines with transcribed lines; splits pages into train / validation / test | seconds |
 | 4 | `.venv/bin/python -m msocr.recognizer train LDII_85885 --run run1` | Trains the recogniser, reporting after every pass | hours |
 | 5 | `.venv/bin/python -m msocr.recognizer test LDII_85885 --run run1` | Final score on 20 pages never used in training | seconds |
+| 6 | `.venv/bin/python tools/levenshtein_alignment.py` | **Auto-align line images with ground truth using Levenshtein distance**.<br>Predicts text on each line image using sharada13, creates NxM Levenshtein distance matrices per page, and finds the best injective mappings between images and GT lines. Handles cases where tseg2 segmentation dropped rows (N < M) or detected extra rows (N > M). Outputs `tools/levenshtein_mapping.json` with train/val/test splits for populating `data/<ms>/lines_seg_torch/`. | seconds-minutes |
+| 7 | `.venv/bin/python tools/plot_levenshtein_unified.py --all` | **Visualise Levenshtein distances for all manuscripts**.<br>Generates heatmaps and distribution plots comparing model predictions (drafts) against ground truth for MM and AS manuscripts. Creates per-page heatmaps, combined grids, and distance histograms in `logs/levenshtein_plots_*/`. Supports `--group mm|as`, `--list`, and individual manuscript IDs. | seconds |
+
+### Levenshtein distance visualisation
+
+The unified script `tools/plot_levenshtein_unified.py` generates heatmaps and statistics for any manuscript that has:
+- Ground truth lines in `data/<ms>/gt_lines.jsonl`
+- Model predictions in `data/<ms>/drafts/` (from `msocr.predict` or fine-tuned models)
+
+```bash
+# List all supported manuscripts
+.venv/bin/python tools/plot_levenshtein_unified.py --list
+
+# Process a single manuscript
+.venv/bin/python tools/plot_levenshtein_unified.py MM_104
+.venv/bin/python tools/plot_levenshtein_unified.py AS_003
+
+# Process groups
+.venv/bin/python tools/plot_levenshtein_unified.py --group mm   # MM_104, MM_002
+.venv/bin/python tools/plot_levenshtein_unified.py --group as   # AS_001–AS_007
+
+# Process all manuscripts
+.venv/bin/python tools/plot_levenshtein_unified.py --all
+
+# Custom output directory
+.venv/bin/python tools/plot_levenshtein_unified.py --all --output my_plots
+```
+
+**Supported manuscripts** (with their draft naming conventions handled automatically):
+- **MM_104**: 10 folios (1r–5v), drafts `1r.txt`, `1v.txt`...
+- **MM_002**: 6 folios (1v–4r), drafts `pg02.txt`, `pg03.txt`...
+- **AS_001**, **AS_002**: 5 pages (pg01–pg05), drafts `AS_XXX_p1.txt`...
+- **AS_003**–**AS_007**: 5 folios (1r–3r), drafts `pg01.txt`, `pg02.txt`...
+
+**Output per manuscript** in `logs/levenshtein_plots_<ms_lower>/`:
+- `{ms}_{folio}_levenshtein_heatmap.png` — per-page heatmap with distance values
+- `{ms}_all_pages_levenshtein.png` — combined grid of all pages
+- `{ms}_distance_distributions.png` — histograms of all / diagonal / off-diagonal distances
+
+The diagonal (blue boxes) shows how well line images align with correct GT lines; low diagonal values = good alignment.
 
 ### The transcription
 

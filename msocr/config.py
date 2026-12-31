@@ -135,6 +135,21 @@ MANUSCRIPTS["AS_007"] = {
     "commentary": "midf",
     "tei": TRAINING / "midf" / "AS_007.xml",
 }
+MANUSCRIPTS["MM_002"] = {
+    "images": TRAINING / "midf" / "MM_002" / "raw",
+    "image_name": _image_name_as_folio,
+    "text": "midf",
+    "commentary": "midf",
+    "tei": TRAINING / "midf" / "MM_002.xml",
+}
+MANUSCRIPTS["MM_104"] = {
+    "images": TRAINING / "midf" / "MM_104" / "raw",
+    "image_name": _image_name_as_folio,
+    "text": "midf",
+    "commentary": "midf",
+    "tei": TRAINING / "midf" / "MM_104.xml",
+}
+
 def _image_name_sk201(num):
     """SK_201's pages are numbered 7-95 directly: page N -> pgNN.jpg"""
     return f"pg{int(num):02d}.jpg"
