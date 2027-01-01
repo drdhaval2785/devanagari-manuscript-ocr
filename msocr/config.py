@@ -275,3 +275,9 @@ MANUSCRIPTS["DP_502"] = {
     "text": "sharada",
     "commentary": "sharada",
 }
+MANUSCRIPTS["DP_503"] = {
+    "images": DATA / "DP_503",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
