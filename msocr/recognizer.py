@@ -809,6 +809,8 @@ CONTRIB_HOLDOUT = 0.1       # ... and the share of its lines (whole folio sides,
 CONTRIB_SCORED_FROM = 30    # once it has this many lines on two sides or more
 OWN_GUARD = 0.5             # a pass that reads the developer's own manuscripts this much worse (CER points) than the
                             # model started with cannot become best.pt, whatever the contributed lines gain
+MATCH_THRESHOLD = 0.40      # normalized Levenshtein similarity threshold for "GT line matched"
+MATCH_GUARD = 0.02          # a pass that matches this much less on own manuscripts than the start cannot be best.pt
 
 
 def contributed_sources(exclude=()):
@@ -984,32 +986,54 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         print(f"  learning rate {lrate} fixed; stops after {lag} passes without gain or {passes} whole-line passes\n")
     else:
         print(f"  learning rate {lrate}, halved after {lr_every} passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
-    print(f"  CER % per manuscript on pages never trained on; mean over the manuscripts trained on picks the best model, "
-          f"own = the mean over the developer's own (a pass more than {OWN_GUARD} worse there than before cannot be best)")
+    print(f"  Match fraction (similarity >= {MATCH_THRESHOLD:.0%}) per manuscript on pages never trained on; "
+          f"mean over manuscripts trained on picks the best model, "
+          f"own = mean over developer's own (a pass more than {MATCH_GUARD:.0%} worse there than before cannot be best)")
     print(f"  pass | stage  | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
     print(f"  -----+--------+-----------+-------+-------+-" + "-+-".join("-" * 6 for _ in short) + "-+------+---------------")
 
     gers = []          # GER per manuscript of the last score(), beside its CER
+    match_fracs = []   # match fraction per manuscript at MATCH_THRESHOLD
 
     def score():
         ev = [evaluate(net, sc, chars) if sc else (float("nan"), []) for _, _, _, sc in sources]
         cers = [c for c, _ in ev]
         gers[:] = [ger(pr) if pr else float("nan") for _, pr in ev]
+        # Compute match fraction at MATCH_THRESHOLD for each manuscript
+        match_fracs[:] = []
+        for _, pr in ev:
+            if pr:
+                matched = sum(1 for pred, truth, _ in pr
+                              if Levenshtein.normalized_similarity(pred, truth) >= MATCH_THRESHOLD)
+                match_fracs.append(matched / len(pr) if pr else 0.0)
+            else:
+                match_fracs.append(float("nan"))
+        # For backwards compatibility, also compute CER for own manuscripts
         scored = [c for c, f in zip(cers, sources) if f[2] and f[3]]
-        own = [c for c, f in zip(cers, sources) if f[2] and f[3] and f[1] != "contributed"]
-        mean = sum(scored) / len(scored)
-        return mean, (sum(own) / len(own) if own else mean), cers
+        own_cers = [c for c, f in zip(cers, sources) if f[2] and f[3] and f[1] != "contributed"]
+        mean_cer = sum(scored) / len(scored) if scored else float("nan")
+        own_cer = sum(own_cers) / len(own_cers) if own_cers else mean_cer
+        # Mean match fraction over manuscripts that have scored lines
+        scored_match = [m for m, f in zip(match_fracs, sources) if f[2] and f[3]]
+        mean_match = sum(scored_match) / len(scored_match) if scored_match else 0.0
+        own_match = [m for m, f in zip(match_fracs, sources) if f[2] and f[3] and f[1] != "contributed"]
+        own_match_mean = sum(own_match) / len(own_match) if own_match else mean_match
+        return mean_match, own_match_mean, match_fracs, mean_cer, own_cer, cers
 
     def mean_ger():
         g = [x for x, f in zip(gers, sources) if f[2] and f[3]]
-        return sum(g) / len(g)
+        return sum(g) / len(g) if g else float("nan")
 
-    def line(ep, stage, loss, mean, own, cers, minutes, verdict):
-        print(f"  {ep:4d} | {stage:6s} | {loss:>9} | {mean:5.2f} | {own:5.2f} | " + " | ".join(f"{c:6.2f}" for c in cers) + f" | {minutes:4.1f} | {verdict}")
+    def line(ep, stage, loss, mean_match, own_match, match_fracs, minutes, verdict):
+        print(f"  {ep:4d} | {stage:6s} | {loss:>9} | {mean_match:5.2%} | {own_match:5.2%} | "
+              + " | ".join(f"{m:6.2%}" for m in match_fracs) + f" | {minutes:4.1f} | {verdict}")
 
-    def row(ep, stage, loss, mean, own, cers, minutes):
+    def row(ep, stage, loss, mean_match, own_match, match_fracs, mean_cer, own_cer, cers, minutes):
         return {"pass": ep, "stage": stage, "loss_per_char": "" if loss == "" else round(float(loss), 4),
-                "mean_cer": round(mean, 3), "own_cer": round(own, 3), **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
+                "mean_match": round(mean_match, 4), "own_match": round(own_match, 4),
+                **{f[0] + "_match": round(m, 4) for f, m in zip(sources, match_fracs)},
+                "mean_cer": round(mean_cer, 3), "own_cer": round(own_cer, 3),
+                **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
                 "mean_ger": round(mean_ger(), 3), **{f"{f[0]} GER": round(g, 3) for f, g in zip(sources, gers)},
                 "minutes": round(minutes, 2)}
 
@@ -1027,9 +1051,9 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         return samples
 
     history = []
-    mean, own, cers = score()
-    line(0, "init", "-", mean, own, cers, (time.time() - t) / 60, "blank (random weights)" if scratch else "before")
-    history.append(row(0, "init", "", mean, own, cers, 0))
+    mean_match, own_match, match_fracs, mean_cer, own_cer, cers = score()
+    line(0, "init", "-", mean_match, own_match, match_fracs, (time.time() - t) / 60, "blank (random weights)" if scratch else "before")
+    history.append(row(0, "init", "", mean_match, own_match, match_fracs, mean_cer, own_cer, cers, 0))
     write_history()
 
     if scratch:
@@ -1039,56 +1063,60 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
             t_ep = time.time()
             pieces = make_pieces(draw_lines(), rng)
             loss = _train_batches(net, pieces, c2i, opt, max(8, batch * 2), rng)
-            mean, own, cers = score()
-            torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean,
-                        "val_ger": mean_ger(), "own_cer": own, "lines": seg, "stage": "pieces"}, run_dir / "last.pt")
-            verdict = "warm-up done" if mean < PIECES_UNTIL_CER else "warm-up on pieces"
-            line(ep, "pieces", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
-            history.append(row(ep, "pieces", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60))
+            mean_match, own_match, match_fracs, mean_cer, own_cer, cers = score()
+            torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean_cer,
+                        "val_ger": mean_ger(), "own_cer": own_cer, "lines": seg, "stage": "pieces"}, run_dir / "last.pt")
+            verdict = "warm-up done" if mean_cer < PIECES_UNTIL_CER else "warm-up on pieces"
+            line(ep, "pieces", f"{loss:.3f}", mean_match, own_match, match_fracs, (time.time() - t_ep) / 60, verdict)
+            history.append(row(ep, "pieces", f"{loss:.3f}", mean_match, own_match, match_fracs, mean_cer, own_cer, cers, (time.time() - t_ep) / 60))
             write_history()
-            if mean < PIECES_UNTIL_CER:
+            if mean_cer < PIECES_UNTIL_CER:
                 break
         print("  stage 1 done; whole lines from the next pass"
-              + ("" if mean < PIECES_UNTIL_CER else f" (warm-up did not reach {PIECES_UNTIL_CER:.0f}%; whole lines start slowly)"))
-        best, best_ep, flat, own0 = None, 0, 0, own
+              + ("" if mean_cer < PIECES_UNTIL_CER else f" (warm-up did not reach {PIECES_UNTIL_CER:.0f}%; whole lines start slowly)"))
+        best, best_ep, flat, own0 = None, 0, 0, own_match
     else:
-        best, best_ep, flat, own0 = mean, 0, 0, own
+        best, best_ep, flat, own0 = mean_match, 0, 0, own_match
 
     for ep in range(1, passes + 1):
         t_ep = time.time()
         loss = _train_batches(net, draw_lines(), c2i, opt, batch, rng)
-        mean, own, cers = score()
-        state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean, "val_ger": mean_ger(), "own_cer": own, "lines": seg,
-                 "sources": [f[0] for f in training], "contributions": packages, "stage": "lines"}
-        if (best is None or mean < best) and own <= own0 + OWN_GUARD:
-            best, best_ep, flat = mean, ep, 0
+        mean_match, own_match, match_fracs, mean_cer, own_cer, cers = score()
+        state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean_cer, "val_ger": mean_ger(), "own_cer": own_cer, "lines": seg,
+                 "sources": [f[0] for f in training], "contributions": packages, "stage": "lines",
+                 "val_match": mean_match, "own_match": own_match}
+        # Best model is selected by match fraction (higher is better), with own manuscript guard
+        if (best is None or mean_match > best) and own_match >= own0 - MATCH_GUARD:
+            best, best_ep, flat = mean_match, ep, 0
             torch.save(state, run_dir / "best.pt")
             verdict = "new best"
         else:
             flat += 1
-            verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if best is not None and mean < best else f"no gain for {flat} pass(es)")
+            verdict = (f"held back: own manuscripts match {own_match:.2%} against {own0:.2%} before" if best is not None and mean_match > best else f"no gain for {flat} pass(es)")
             if not fixed_lr and flat % lr_every == 0:
                 for g in opt.param_groups:
                     g["lr"] *= 0.5
                 verdict += f", learning rate now {opt.param_groups[0]['lr']:.1e}"
         torch.save(state, run_dir / "last.pt")
-        line(ep, "lines", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
-        history.append(row(ep, "lines", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60))
+        line(ep, "lines", f"{loss:.3f}", mean_match, own_match, match_fracs, (time.time() - t_ep) / 60, verdict)
+        history.append(row(ep, "lines", f"{loss:.3f}", mean_match, own_match, match_fracs, mean_cer, own_cer, cers, (time.time() - t_ep) / 60))
         write_history()
         if flat >= lag:
             print(f"  no gain for {lag} passes: stopping")
             break
     start = "blank" if scratch else "before"
-    print(f"\n[pool] mean CER over the {len([f for f in training if f[3]])} manuscripts scored: {history[0]['mean_cer']:.2f}% {start} -> {best:.2f}% after (pass {best_ep})"
+    print(f"\n[pool] mean match fraction (>= {MATCH_THRESHOLD:.0%}) over the {len([f for f in training if f[3]])} manuscripts scored: {history[0]['mean_match']:.2%} {start} -> {best:.2%} after (pass {best_ep})"
           + (f"; {len(packages)} contributed package(s) in it" if packages and best_ep else ""))
     print(f"  model: {run_dir / 'best.pt'}" if best_ep else "  no improvement; no model saved")
-    if best_ep:         # CER and GER of each manuscript, before and with the model kept
+    if best_ep:         # Match fraction and GER of each manuscript, before and with the model kept
         h0 = history[0]
         hb = next(r for r in history if r["pass"] == best_ep and r["stage"] == "lines")
         print(f"  mean GER (akṣaras): {h0['mean_ger']:.2f}% {start} -> {hb['mean_ger']:.2f}% after")
-        print(f"  {'manuscript':<22} {'CER before':>10} {'after':>7}   {'GER before':>10} {'after':>7}")
+        print(f"  {'manuscript':<22} {'Match before':>12} {'after':>7}   {'GER before':>10} {'after':>7}")
         for f in sources:
-            print(f"  {f[0]:<22} {h0[f[0]]:>10.2f} {hb[f[0]]:>7.2f}   {h0[f[0] + ' GER']:>10.2f} {hb[f[0] + ' GER']:>7.2f}")
+            match_before = h0.get(f[0] + '_match', 0)
+            match_after = hb.get(f[0] + '_match', 0)
+            print(f"  {f[0]:<22} {match_before:>12.2%} {match_after:>7.2%}   {h0[f[0] + ' GER']:>10.2f} {hb[f[0] + ' GER']:>7.2f}")
     return history
 
 

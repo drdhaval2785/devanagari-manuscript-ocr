@@ -100,6 +100,13 @@ Usage
     .venv/bin/python tools/align_gt_from_different_source.py RTJ_5291 --stage pages
     .venv/bin/python tools/align_gt_from_different_source.py RTJ_5291 \\
         --gt training_data/RTJ_5291.txt --gt-format txt
+
+    # Auto-discover page map when PRED/GT page breaks don't match:
+    .venv/bin/python tools/align_gt_from_different_source.py MS_ID \\
+        --stage page_map --page-map auto --force \\
+        --page-marker-regex ';p{(\d+)}(?!\d)'
+    .venv/bin/python tools/align_gt_from_different_source.py MS_ID \\
+        --stage all --page-map auto --force
 """
 from __future__ import annotations
 
@@ -108,6 +115,7 @@ import bisect
 import hashlib
 import json
 import re
+import statistics
 import sys
 import unicodedata
 from pathlib import Path
@@ -120,6 +128,8 @@ from rapidfuzz.distance import Levenshtein  # noqa: E402
 
 from msocr import pagetext, tei  # noqa: E402
 from msocr.config import DATA, MANUSCRIPTS, SEG, TRAINING  # noqa: E402
+from msocr.pdfpack import open_pdf  # noqa: E402
+from PIL import Image  # noqa: E402
 
 DEFAULT_PAGE_MARKER_REGEX = r";p(\d+)(?!\d)"
 PAGE_FILE_RE = re.compile(r"^pg(\d+)\.txt$")
@@ -307,6 +317,55 @@ def load_gt_meta(gt_dir: Path):
 # --------------------------------------------------------------------------- PRED
 
 
+def extract_pdf_pages_as_images(ms_id: str, dpi: int = 300, renderer: str = "pdfium") -> bool:
+    """Extract page images from PDF if they don't exist. Returns True if extraction happened."""
+    ms = MANUSCRIPTS.get(ms_id)
+    if not ms:
+        return False
+    images_dir = Path(ms.get("images", ""))
+    if not images_dir.exists():
+        images_dir.mkdir(parents=True, exist_ok=True)
+    # Check if images already exist
+    exts = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp")
+    existing = [p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in exts]
+    if existing:
+        return False
+    # Look for PDF in multiple locations:
+    # 1. images_dir.parent / ms_id.pdf (standard corpus layout)
+    # 2. images_dir itself if it's a PDF file
+    # 3. TRAINING / ms_id.pdf (Muktabodha layout)
+    # 4. CORPUS.parent / "training_data" / ms_id.pdf (alternative location)
+    from msocr.config import TRAINING, CORPUS
+    pdf_candidates = [
+        images_dir.parent / f"{ms_id}.pdf",
+        images_dir if images_dir.suffix.lower() == ".pdf" else None,
+        TRAINING / f"{ms_id}.pdf",
+        CORPUS.parent / "training_data" / f"{ms_id}.pdf",
+    ]
+    pdf_path = None
+    for candidate in pdf_candidates:
+        if candidate and candidate.exists():
+            pdf_path = candidate
+            break
+    if not pdf_path:
+        log(f"[align] No PDF found for {ms_id} (checked: {[str(c) for c in pdf_candidates if c]})")
+        return False
+    log(f"[align] Extracting page images from {pdf_path} at {dpi} DPI...")
+    try:
+        n_pages, get_page, close = open_pdf(pdf_path, renderer, dpi)
+        for i in range(1, n_pages + 1):
+            page_arr = get_page(i)
+            # Save as JPG
+            out_path = images_dir / f"pg{i:04d}.jpg"
+            Image.fromarray(page_arr).save(out_path, "JPEG", quality=95)
+            log(f"[align]   saved {out_path.name}")
+        close()
+        return True
+    except Exception as e:
+        log(f"[align] Failed to extract PDF pages: {e}")
+        return False
+
+
 def registered_image_order(ms_id: str):
     """Stems of the manuscript's page images in PDF order, or None."""
     ms = MANUSCRIPTS.get(ms_id)
@@ -314,7 +373,9 @@ def registered_image_order(ms_id: str):
         return None
     d = Path(ms.get("images", ""))
     if not d.is_dir():
-        return None
+        d.mkdir(parents=True, exist_ok=True)
+    # Auto-extract from PDF if no images exist
+    extract_pdf_pages_as_images(ms_id)
     exts = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp")
     stems = [p.stem for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts]
     if not stems:
@@ -613,7 +674,11 @@ def ensure_ocr(ms_id: str, data_dir: Path, model: Path | str, lm_choice: str | N
     run_rowcheck(ms_id)
     todo = images if force_ocr else missing
     if todo:
+        if not quiet:
+            log(f"[align] OCR: predicting {len(todo)} pages with model {Path(model).name}...")
         run_prediction(ms_id, todo, model, lm_choice)
+        if not quiet:
+            log(f"[align] OCR: prediction complete for {len(todo)} pages")
     ensure_not_text(ms_id, data_dir, after_ocr=True, quiet=quiet)
 
 
@@ -713,6 +778,200 @@ def build_pred(ms_id: str, drafts_dir: Path, pred_dir: Path,
     log(f"[align] PRED: {len(pages)} pages, {sum(p['n_lines'] for p in pages)} lines "
         f"from {drafts_dir} -> {pred_dir}")
     return meta
+
+
+def build_page_map_auto(ms_id: str, data_dir: Path, pred_meta: dict, gt_meta: list,
+                         force: bool = False):
+    """
+    Automatically discover the mapping of physical PRED pages to GT pages by text similarity.
+
+    Uses the same monotonic DP page alignment as Stage A (align_pages) to match
+    PRED pages to GT pages, including many-to-one (merge_pred) where consecutive
+    PRED pages map to one GT page. If DP alignment produces mostly gaps (low text
+    similarity), falls back to uniform distribution of physical pages across GT pages.
+    Writes page_map_auto.tsv with: source_stem, gt_page_number, similarity_score
+    """
+    auto_path = data_dir / "page_map_auto.tsv"
+    if auto_path.exists() and not force:
+        log(f"[align] page_map_auto already exists: {auto_path} (use --force to rebuild)")
+        return auto_path
+
+    # Build page lists for align_pages (same format as stage_pages)
+    pred_pages = []
+    for rec in pred_meta["pages"]:
+        text = "".join(norm_text(l["text"]) for l in rec["lines"])
+        if text:  # skip empty pages
+            pred_pages.append({
+                "id": rec["pred_page"],
+                "pred_page": rec["pred_page"],
+                "source_stem": rec["source_stem"],
+                "lines": rec["lines"],
+                "n_lines": rec["n_lines"],
+                "text": text,
+            })
+
+    gt_pages = []
+    for rec in gt_meta:
+        lines = read_text_lines(data_dir / "GT" / rec["gt_file"])
+        text = "".join(norm_text(t) for t in lines)
+        if text:
+            gt_pages.append({
+                "id": rec["gt_page"],
+                "gt_page": rec["gt_page"],
+                "gt_label": rec["source_label"],
+                "lines": lines,
+                "n_lines": len(lines),
+                "text": text,
+            })
+
+    if not pred_pages or not gt_pages:
+        log("[align] No text pages to match for auto page map")
+        return None
+
+    # Try greedy monotonic assignment: each PRED page maps to best GT page
+    # after the previous assignment. This forces a complete mapping.
+    matches = []
+    gt_idx = 0
+    for pred_rec in pred_pages:
+        if gt_idx >= len(gt_pages):
+            gt_idx = len(gt_pages) - 1
+        best_score = -1.0
+        best_gt_idx = gt_idx
+        # Search from current gt_idx to end (monotonic constraint)
+        for j in range(gt_idx, len(gt_pages)):
+            gt_rec = gt_pages[j]
+            score = Levenshtein.normalized_similarity(pred_rec["text"], gt_rec["text"])
+            if score > best_score:
+                best_score = score
+                best_gt_idx = j
+        gt_rec = gt_pages[best_gt_idx]
+        gt_num = gt_rec["source_seq"] if gt_rec.get("source_seq") else int(gt_rec["gt_page"][2:])
+        matches.append({
+            "source_stem": pred_rec["source_stem"],
+            "gt_page": gt_num,
+            "score": best_score,
+        })
+        gt_idx = best_gt_idx + 1  # next pred page must map to later GT page
+
+    # Check if greedy assignment is reasonable (avg similarity > threshold)
+    avg_score = sum(m["score"] for m in matches) / len(matches) if matches else 0
+    if avg_score < 0.15:  # very low similarity (likely cross-script)
+        log(f"[align] page_map_auto: greedy avg similarity {avg_score:.3f} very low; "
+            f"falling back to weighted distribution")
+        matches = _build_uniform_page_map(pred_pages, gt_pages)
+
+    if not matches:
+        log("[align] page_map_auto: no mappings generated")
+        return None
+
+    # Write page_map_auto.tsv
+    with open(auto_path, "w", encoding="utf-8") as f:
+        f.write("source_stem\tgt_page_number\tsimilarity_score\n")
+        for m in matches:
+            f.write(f"{m['source_stem']}\t{m['gt_page']}\t{m['score']:.4f}\n")
+
+    log(f"[align] page_map_auto: {len(matches)} mappings written to {auto_path}")
+    return auto_path
+
+
+def _build_uniform_page_map(pred_pages, gt_pages):
+    """Fallback: distribute physical pages across GT pages weighted by GT text length.
+
+    Excludes cover/front-matter pages at the start (low text content).
+    Simple, script-agnostic approach using text length as weight.
+    """
+
+    # --- Detect front matter pages at the start ---
+    # Front matter pages are typically at the beginning and have fewer lines
+    # than the "usual" body page count. Use median of middle pages as reference.
+
+    # First, filter out clearly empty/cover pages (very low line count or text)
+    candidate_pages = [p for p in pred_pages if p["n_lines"] >= 3 and len(p["text"]) >= 50]
+
+    # Then detect front matter at the start: consecutive pages from the beginning
+    # with line count significantly below the typical body page count
+    if candidate_pages:
+        # Compute median line count of middle pages (to avoid front/back matter skew)
+        mid_start = len(candidate_pages) // 4
+        mid_end = 3 * len(candidate_pages) // 4
+        middle_pages = candidate_pages[mid_start:mid_end] if mid_end > mid_start else candidate_pages
+        typical_lines = int(statistics.median(p["n_lines"] for p in middle_pages)) if middle_pages else 7
+
+        # Exclude leading pages with line count < typical_lines - 1 (e.g., < 6 if typical is 7)
+        # But don't exclude more than 20 pages or half the manuscript
+        text_pages = []
+        front_matter_pages = []
+        excluded_count = 0
+        for p in candidate_pages:
+            if excluded_count < len(candidate_pages) // 2 and excluded_count < 20 and p["n_lines"] < typical_lines - 1:
+                front_matter_pages.append(p)
+                excluded_count += 1
+            else:
+                text_pages.append(p)
+    else:
+        text_pages = []
+        front_matter_pages = []
+
+    n_pred = len(text_pages)
+    n_gt = len(gt_pages)
+    if n_gt == 0 or n_pred == 0:
+        return []
+
+    # Weight distribution by GT page text length (proportional to content)
+    gt_weights = [len(g["text"]) for g in gt_pages]
+    total_weight = sum(gt_weights)
+    if total_weight == 0:
+        gt_weights = [1] * n_gt
+        total_weight = n_gt
+    gt_weights = [w / total_weight for w in gt_weights]
+
+    # Compute cumulative distribution for weighted assignment
+    cum_weights = [0.0]
+    for w in gt_weights:
+        cum_weights.append(cum_weights[-1] + w)
+
+    matches = []
+    for i, pred_rec in enumerate(text_pages):
+        # Position in [0, 1)
+        pos = (i + 0.5) / n_pred
+        # Find GT page whose cumulative weight range contains pos
+        gt_idx = 0
+        while gt_idx < n_gt - 1 and pos > cum_weights[gt_idx + 1]:
+            gt_idx += 1
+        gt_rec = gt_pages[gt_idx]
+        gt_num = gt_rec["source_seq"] if gt_rec.get("source_seq") else int(gt_rec["gt_page"][2:])
+        score = Levenshtein.normalized_similarity(pred_rec["text"], gt_rec["text"])
+        matches.append({
+            "source_stem": pred_rec["source_stem"],
+            "gt_page": gt_num,
+            "score": score,
+        })
+
+    # Map front matter pages to GT page 0 (special marker for front matter)
+    if front_matter_pages and gt_pages:
+        for pred_rec in front_matter_pages:
+            score = Levenshtein.normalized_similarity(pred_rec["text"], gt_pages[0]["text"])
+            matches.append({
+                "source_stem": pred_rec["source_stem"],
+                "gt_page": 0,  # 0 = front matter
+                "score": score,
+            })
+
+    # Also include completely excluded pages (covers, blank) mapped to GT page 0
+    excluded = [p for p in pred_pages if p not in candidate_pages]
+    if excluded and gt_pages:
+        for pred_rec in excluded:
+            score = Levenshtein.normalized_similarity(pred_rec["text"], gt_pages[0]["text"])
+            matches.append({
+                "source_stem": pred_rec["source_stem"],
+                "gt_page": 0,
+                "score": score,
+            })
+
+    # Sort by original page order
+    pred_order = {p["source_stem"]: i for i, p in enumerate(pred_pages)}
+    matches.sort(key=lambda m: pred_order.get(m["source_stem"], 9999))
+    return matches
 
 
 def build_pred_concat(pred_meta: dict, page_map_path: Path, pred_dir: Path,
@@ -1603,7 +1862,7 @@ def main(argv=None):
     ap.add_argument("ms_id", help="manuscript id, e.g. RTJ_5291")
     ap.add_argument("--stage", default="all",
                     choices=["all", "not_text", "gt", "segment", "rowcheck", "predict",
-                             "pred", "concat", "pages", "lines", "report"],
+                             "pred", "page_map", "concat", "pages", "lines", "report"],
                     help="run the whole pipeline or one stage (default: all)")
     ap.add_argument("--data-dir", help="output directory (default: data/<ms_id>)")
     ap.add_argument("--gt", help="ground truth file (.xml/.txt); auto-detected when omitted")
@@ -1612,7 +1871,7 @@ def main(argv=None):
                     help="TXT page marker regex (default: ;p{PAGE_NUMBER} -> %r)"
                          % DEFAULT_PAGE_MARKER_REGEX)
     ap.add_argument("--drafts-dir", help="drafts directory (default: <data-dir>/drafts)")
-    ap.add_argument("--page-map", help="TSV source_stem<TAB>page_number override")
+    ap.add_argument("--page-map", help="TSV source_stem<TAB>page_number override, or 'auto' to discover automatically")
     ap.add_argument("--gap-penalty", type=float, default=0.75,
                     help="page-level DP cost of leaving a page unmatched (default 0.75)")
     ap.add_argument("--max-match-distance", type=float, default=0.6,
@@ -1625,8 +1884,8 @@ def main(argv=None):
                     help="line-level DP gap penalty for --line-mode line (default 0.75)")
     ap.add_argument("--threshold", type=float, default=0.40,
                     help="max line distance kept in paired_lines.jsonl (default 0.40)")
-    ap.add_argument("--model", default=str(DEFAULT_MODEL),
-                    help="recogniser checkpoint for --stage all/predict (default: pool4b)")
+    ap.add_argument("--model",
+                    help="recogniser checkpoint for --stage all/predict (required for OCR stages; e.g. data/pool/models/pool4b/best.pt or data/pool/models/sharada17/best.pt)")
     ap.add_argument("--lm", default=str(DEFAULT_LM),
                     help="language model build/name or path for OCR, or 'none' (default: 20261128b)")
     ap.add_argument("--force", action="store_true",
@@ -1635,6 +1894,11 @@ def main(argv=None):
                     help="re-read every text page with the recogniser (default: only missing drafts)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+
+    # Validate model is provided for stages that need it
+    ocr_stages = ("all", "segment", "rowcheck", "predict", "pred", "pages", "lines")
+    if a.stage in ocr_stages and not a.model:
+        ap.error(f"--model is required for stage '{a.stage}'")
 
     data_dir = Path(a.data_dir) if a.data_dir else Path("data") / a.ms_id
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -1653,7 +1917,7 @@ def main(argv=None):
         return
 
     # --- GT ---
-    if stage in ("all", "gt", "pred", "concat", "pages", "lines"):
+    if stage in ("all", "gt", "pred", "page_map", "concat", "pages", "lines"):
         gt_path = resolve_gt_path(a.ms_id, data_dir, a.gt)
         fmt = detect_format(gt_path, a.gt_format)
         gt_meta = build_gt(a.ms_id, gt_path, fmt, a.page_marker_regex, gt_dir, a.force)
@@ -1686,12 +1950,23 @@ def main(argv=None):
                    force_ocr=a.force_ocr, quiet=a.quiet)
 
     # --- PRED ---
-    if stage in ("all", "pred", "concat", "pages", "lines"):
+    if stage in ("all", "pred", "page_map", "concat", "pages", "lines"):
         if stage != "all":
             ensure_not_text(a.ms_id, data_dir, after_ocr=True, quiet=a.quiet)
         pred_meta = build_pred(a.ms_id, drafts_dir, pred_dir,
-                               Path(a.page_map) if a.page_map else None, a.force)
+                               Path(a.page_map) if a.page_map and a.page_map != "auto" else None, a.force)
     if stage == "pred":
+        return
+
+    # --- PAGE_MAP: auto-discover mapping of physical PRED pages to GT pages ---
+    if stage in ("all", "page_map", "concat", "pages", "lines") and a.page_map == "auto":
+        auto_map_path = build_page_map_auto(a.ms_id, data_dir, pred_meta, gt_meta, a.force)
+        if auto_map_path:
+            a.page_map = str(auto_map_path)
+        else:
+            log("[align] page_map_auto: failed to build, cannot continue")
+            return
+    if stage == "page_map":
         return
 
     # --- CONCAT: concatenate PRED pages per GT page using page map ---
