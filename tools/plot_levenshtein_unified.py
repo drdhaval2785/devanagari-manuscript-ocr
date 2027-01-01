@@ -7,7 +7,13 @@ Usage:
     python plot_levenshtein_unified.py MM_002
     python plot_levenshtein_unified.py AS_001
     python plot_levenshtein_unified.py AS_003
+    python plot_levenshtein_unified.py RTJ_5291
     python plot_levenshtein_unified.py --all
+
+RTJ_5291 is a 'paired_lines' manuscript: the plot uses the ``distance`` field
+already recorded in data/RTJ_5291/paired_lines.jsonl (normalized Levenshtein
+distance of each accepted T2-chunk / PRED-row pair) instead of recomputing an
+N x M matrix from drafts and gt_lines.
 
 This script handles all manuscript types with their specific naming conventions
 and page/folio structures through a configuration system.
@@ -202,6 +208,13 @@ MS_CONFIG = {
         'gt_text_key': 'text',
     },
 
+    # Aligned directly from paired_lines.jsonl (see align_gt_from_different_source.py):
+    # uses each record's recorded 'distance' instead of recomputing matrices.
+    'RTJ_5291': {
+        'type': 'paired_lines',
+        'paired_lines': 'data/RTJ_5291/paired_lines.jsonl',
+    },
+
     'SK_201': {
         'type': 'other',
         'folio_order': ['7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', '71', '72', '76', '77', '78', '79', '80', '81', '82', '83', '84', '85', '90', '91', '92', '93'],
@@ -237,10 +250,10 @@ MS_CONFIG = {
 MS_GROUPS = {
     'mm': ['MM_104', 'MM_103', 'MM_002', 'MM_101'],
     'as': ['AS_001', 'AS_002', 'AS_003', 'AS_004', 'AS_005', 'AS_006', 'AS_007'],
-    'other': ['MB_00644', 'RTJ_3887', 'SK_201', 'SK_202', 'UPSS_72'],
+    'other': ['MB_00644', 'RTJ_3887', 'RTJ_5291', 'SK_201', 'SK_202', 'UPSS_72'],
     'all': ['AS_001', 'AS_002', 'AS_003', 'AS_004', 'AS_005', 'AS_006', 'AS_007',
             'MB_00644', 'MM_002', 'MM_101', 'MM_103', 'MM_104',
-            'RTJ_3887', 'SK_201', 'SK_202', 'UPSS_72'],
+            'RTJ_3887', 'RTJ_5291', 'SK_201', 'SK_202', 'UPSS_72'],
 }
 
 
@@ -597,6 +610,162 @@ def write_json_summary(ms_id, folios_data, output_dir, threshold=0.40):
 
 
 # =============================================================================
+# PAIRED-LINES MODE (e.g. RTJ_5291: distances already in paired_lines.jsonl)
+# =============================================================================
+
+def load_paired_lines_distances(path):
+    """Read the recorded 'distance' values from a paired_lines.jsonl file."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"paired_lines not found: {path}")
+    records = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            d = rec.get('distance')
+            if d is None:
+                continue
+            records.append({
+                'distance': float(d),
+                'suspect': bool(rec.get('suspect')),
+                'pred_page': rec.get('pred_page'),
+                'gt_page': rec.get('gt_page'),
+            })
+    return records
+
+
+def _distance_stats(values):
+    if len(values) == 0:
+        return {'n': 0}
+    return {
+        'n': int(len(values)),
+        'mean': round(float(np.mean(values)), 4),
+        'median': round(float(np.median(values)), 4),
+        'p90': round(float(np.quantile(values, 0.90)), 4),
+        'max': round(float(np.max(values)), 4),
+    }
+
+
+def build_paired_lines_summary(ms_id, records, source, threshold=0.40):
+    dist = np.array([r['distance'] for r in records], dtype=float)
+    suspect = np.array([r['suspect'] for r in records], dtype=bool)
+    return {
+        'manuscript': ms_id,
+        'source': source,
+        'threshold': threshold,
+        'total_aligned_pairs': int(len(dist)),
+        'num_bad_pairs': int((dist > threshold).sum()),
+        'num_suspect_pairs': int(suspect.sum()),
+        'distance': _distance_stats(dist),
+        'not_suspect': _distance_stats(dist[~suspect]),
+        'suspect': _distance_stats(dist[suspect]),
+    }
+
+
+def plot_paired_lines_distances(ms_id, records, output_dir, threshold=0.40):
+    """Plot the distribution of recorded paired-line distances (histogram + ECDF + suspect split)."""
+    os.makedirs(output_dir, exist_ok=True)
+    dist = np.array([r['distance'] for r in records], dtype=float)
+    suspect = np.array([r['suspect'] for r in records], dtype=bool)
+
+    hi = min(1.0, max(float(dist.max()), threshold) * 1.05)
+    bins = np.linspace(0.0, hi, 41)
+    mean = float(np.mean(dist))
+    median = float(np.median(dist))
+    p90 = float(np.quantile(dist, 0.90))
+
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5))
+
+    # 1. Histogram of all paired-line distances
+    axes[0].hist(dist, bins=bins, edgecolor='black', alpha=0.7, color='steelblue')
+    axes[0].axvline(mean, color='red', linestyle='--', label=f'Mean: {mean:.3f}')
+    axes[0].axvline(median, color='green', linestyle=':', linewidth=2,
+                    label=f'Median: {median:.3f}')
+    axes[0].axvline(threshold, color='black', linestyle='-.',
+                    label=f'Threshold: {threshold:.2f}')
+    axes[0].set_xlabel('Normalized Levenshtein Distance')
+    axes[0].set_ylabel('Count')
+    axes[0].set_title(f'All paired lines (n={len(dist)})')
+    axes[0].legend(fontsize=8)
+
+    # 2. Cumulative distribution
+    sorted_d = np.sort(dist)
+    cdf = np.arange(1, len(sorted_d) + 1) / len(sorted_d)
+    axes[1].plot(sorted_d, cdf, color='steelblue', linewidth=2)
+    axes[1].axvline(threshold, color='black', linestyle='-.',
+                    label=f'Threshold: {threshold:.2f}')
+    axes[1].axvline(median, color='green', linestyle=':', linewidth=2,
+                    label=f'Median: {median:.3f}')
+    axes[1].axvline(p90, color='orange', linestyle='--', label=f'p90: {p90:.3f}')
+    axes[1].set_xlim(0, hi)
+    axes[1].set_ylim(0, 1.02)
+    axes[1].set_xlabel('Normalized Levenshtein Distance')
+    axes[1].set_ylabel('Cumulative fraction')
+    axes[1].set_title('Cumulative distribution')
+    axes[1].grid(alpha=0.3)
+    axes[1].legend(fontsize=8, loc='lower right')
+
+    # 3. Suspect vs non-suspect pages
+    nonsus = dist[~suspect]
+    sus = dist[suspect]
+    axes[2].hist(
+        nonsus, bins=bins, alpha=0.65, edgecolor='black', color='green',
+        label=(f'Not suspect (n={len(nonsus)}, mean {nonsus.mean():.3f})'
+               if len(nonsus) else 'Not suspect (n=0)'))
+    axes[2].hist(
+        sus, bins=bins, alpha=0.55, edgecolor='black', color='orange',
+        label=(f'Suspect (n={len(sus)}, mean {sus.mean():.3f})'
+               if len(sus) else 'Suspect (n=0)'))
+    axes[2].axvline(threshold, color='black', linestyle='-.',
+                    label=f'Threshold: {threshold:.2f}')
+    axes[2].set_xlabel('Normalized Levenshtein Distance')
+    axes[2].set_ylabel('Count')
+    axes[2].set_title('Suspect vs non-suspect pages')
+    axes[2].legend(fontsize=8)
+
+    fig.suptitle(
+        f'{ms_id}: paired-line edit distance (normalized Levenshtein, from paired_lines.jsonl)',
+        fontsize=13, fontweight='bold')
+    plt.tight_layout()
+    output_path = os.path.join(output_dir, f'{ms_id}_paired_lines_distance_distribution.png')
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    return output_path
+
+
+def process_paired_lines(ms_id, config, output_base='logs', threshold=0.40):
+    """Plot distances recorded in paired_lines.jsonl (no matrix recomputation)."""
+    output_dir = f'{output_base}/levenshtein_plots_{ms_id.lower()}'
+    print(f"\n{'=' * 60}")
+    print(f"Processing {ms_id} (paired_lines mode)")
+    print(f"{'=' * 60}")
+    try:
+        source = config['paired_lines']
+        records = load_paired_lines_distances(source)
+        if not records:
+            print(f"  [WARNING] No distances in {source}")
+            return False
+        print(f"  Loaded {len(records)} distances from {source}")
+        path = plot_paired_lines_distances(ms_id, records, output_dir, threshold)
+        print(f"    Saved: {path}")
+        summary = build_paired_lines_summary(ms_id, records, source, threshold)
+        json_path = os.path.join(output_dir, f'{ms_id}_levenshtein_summary.json')
+        with open(json_path, 'w', encoding='utf-8') as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+        print(f"    Saved: {json_path}  ({summary['num_bad_pairs']} bad pairs of "
+              f"{summary['total_aligned_pairs']} aligned)")
+        print(f"\n  Done! Plots saved to {output_dir}/")
+        return summary
+    except Exception as e:
+        print(f"  [ERROR] {ms_id}: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+# =============================================================================
 # MAIN PROCESSING
 # =============================================================================
 
@@ -607,6 +776,8 @@ def process_manuscript(ms_id, output_base='logs', threshold=0.40):
         return False
 
     config = MS_CONFIG[ms_id]
+    if config.get('type') == 'paired_lines':
+        return process_paired_lines(ms_id, config, output_base, threshold)
     output_dir = f'{output_base}/levenshtein_plots_{ms_id.lower()}'
 
     print(f"\n{'='*60}")
