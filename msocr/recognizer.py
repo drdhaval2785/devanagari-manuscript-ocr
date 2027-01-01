@@ -887,7 +887,7 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
 
 
 def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
-         contributions=True, seg="seg", scratch=False, exact_quota=False, fixed_lr=False, pieces_max_passes=25):
+         contributions=True, seg="seg", scratch=False, exact_quota=False, fixed_lr=False, pieces_max_passes=25, lr_every=3):
     """Train on every manuscript that has training text, all at once: continue `base`, or start
     from `scratch` (random weights).
 
@@ -983,7 +983,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
     if fixed_lr:
         print(f"  learning rate {lrate} fixed; stops after {lag} passes without gain or {passes} whole-line passes\n")
     else:
-        print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
+        print(f"  learning rate {lrate}, halved after {lr_every} passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
     print(f"  CER % per manuscript on pages never trained on; mean over the manuscripts trained on picks the best model, "
           f"own = the mean over the developer's own (a pass more than {OWN_GUARD} worse there than before cannot be best)")
     print(f"  pass | stage  | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
@@ -1067,7 +1067,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         else:
             flat += 1
             verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if best is not None and mean < best else f"no gain for {flat} pass(es)")
-            if not fixed_lr and flat % 3 == 0:
+            if not fixed_lr and flat % lr_every == 0:
                 for g in opt.param_groups:
                     g["lr"] *= 0.5
                 verdict += f", learning rate now {opt.param_groups[0]['lr']:.1e}"
@@ -1139,6 +1139,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-passes", type=int, default=80)
     ap.add_argument("--lag", type=int, default=8)
     ap.add_argument("--lrate", type=float, help="learning rate to start at (default: train 0.001, pool 0.0003)")
+    ap.add_argument("--lr-every", type=int, default=3, help="pool: halve the LR after this many passes without gain")
     ap.add_argument("--fixed-lr", action="store_true", help="pool: keep the learning rate fixed instead of halving it after 3 passes without gain")
     ap.add_argument("--pieces-max-passes", type=int, default=25, help="pool/train: max passes for pieces warm-up stage 1 (default: 25, set to 1 for immediate whole lines)")
     ap.add_argument("--threads", type=int, default=6)
@@ -1152,7 +1153,7 @@ if __name__ == "__main__":
     if a.command == "pool":
         pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
              threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch,
-             exact_quota=a.exact_quota, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes)
+             exact_quota=a.exact_quota, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes, lr_every=a.lr_every)
         raise SystemExit
     if a.command == "pretrain":
         pretrain(run=a.run, max_passes=a.max_passes, lrate=a.lrate or 1e-3, threads=a.threads, seed=a.seed, base=a.pretrain_base)

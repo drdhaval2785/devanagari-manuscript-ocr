@@ -715,6 +715,104 @@ def build_pred(ms_id: str, drafts_dir: Path, pred_dir: Path,
     return meta
 
 
+def build_pred_concat(pred_meta: dict, page_map_path: Path, pred_dir: Path,
+                       gt_meta: list, force: bool = False):
+    """
+    Build concatenated PRED pages from a page map that maps physical PRED pages to GT pages.
+
+    The page_map TSV has: source_stem <tab> gt_page_number
+    Multiple physical pages can map to the same GT page - they will be concatenated.
+
+    Returns a new pred_meta dict with one page per GT page.
+    """
+    import shutil
+
+    concat_dir = pred_dir.parent / "PRED_concat"
+    meta_path = concat_dir / "page_meta.json"
+
+    # Check if already built
+    if meta_path.exists() and not force:
+        old = json.loads(meta_path.read_text(encoding="utf-8"))
+        if old.get("drafts_fingerprint") == pred_meta.get("drafts_fingerprint"):
+            log(f"[align] PRED_concat already built: {concat_dir} (use --force to rebuild)")
+            return old
+        log("[align] PRED_concat stale (drafts changed since last build); rebuilding")
+
+    # Read page map: source_stem -> gt_page_number
+    page_map = read_page_map(page_map_path)
+    if not page_map:
+        log("[align] No page map entries found, skipping concatenation")
+        return pred_meta
+
+    # Group PRED pages by GT page number
+    pred_by_stem = {p["source_stem"]: p for p in pred_meta["pages"]}
+    gt_to_preds = {}
+    for stem, gt_num in page_map.items():
+        if stem in pred_by_stem:
+            if gt_num not in gt_to_preds:
+                gt_to_preds[gt_num] = []
+            gt_to_preds[gt_num].append(pred_by_stem[stem])
+
+    if not gt_to_preds:
+        log("[align] No matching PRED pages for page map entries")
+        return pred_meta
+
+    # Sort GT pages and within each, sort PRED pages by PDF page number
+    for gt_num in gt_to_preds:
+        gt_to_preds[gt_num].sort(key=lambda p: p["page_number"])
+
+    # Create concatenated directory
+    if force and concat_dir.exists():
+        shutil.rmtree(concat_dir)
+    concat_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build concatenated pages
+    concat_pages = []
+    map_rows = []
+
+    for gt_num in sorted(gt_to_preds.keys()):
+        preds = gt_to_preds[gt_num]
+
+        # Concatenate text and line metadata
+        all_lines_meta = []
+        for p in preds:
+            all_lines_meta.extend(p["lines"])
+
+        pred_page = f"pg{gt_num:03d}"
+        text_content = "\n".join(l["text"] for l in all_lines_meta)
+
+        # Write concatenated text file
+        (concat_dir / f"{pred_page}.txt").write_text(text_content, encoding="utf-8")
+
+        concat_pages.append({
+            "pred_page": pred_page,
+            "page_number": gt_num,
+            "source_stem": f"concat_gt{gt_num}",
+            "source_file": f"{pred_page}.txt",
+            "n_lines": len(all_lines_meta),
+            "lines": all_lines_meta,
+        })
+        map_rows.append((pred_page, f"concat_gt{gt_num}", gt_num, len(all_lines_meta)))
+
+    # Write metadata
+    concat_meta = {
+        "ms_id": pred_meta["ms_id"],
+        "drafts_fingerprint": pred_meta.get("drafts_fingerprint", ""),
+        "pages": concat_pages
+    }
+    meta_path.write_text(json.dumps(concat_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Write page_map.tsv
+    with open(concat_dir / "page_map.tsv", "w", encoding="utf-8") as f:
+        f.write("pred_page\tsource_stem\tpdf_page\tn_lines\n")
+        for row in map_rows:
+            f.write("\t".join(str(x) for x in row) + "\n")
+
+    log(f"[align] PRED_concat: {len(concat_pages)} pages, {sum(p['n_lines'] for p in concat_pages)} lines "
+        f"from {len(pred_meta['pages'])} physical pages -> {concat_dir}")
+    return concat_meta
+
+
 # --------------------------------------------------------------------------- suspects
 
 
@@ -1505,7 +1603,7 @@ def main(argv=None):
     ap.add_argument("ms_id", help="manuscript id, e.g. RTJ_5291")
     ap.add_argument("--stage", default="all",
                     choices=["all", "not_text", "gt", "segment", "rowcheck", "predict",
-                             "pred", "pages", "lines", "report"],
+                             "pred", "concat", "pages", "lines", "report"],
                     help="run the whole pipeline or one stage (default: all)")
     ap.add_argument("--data-dir", help="output directory (default: data/<ms_id>)")
     ap.add_argument("--gt", help="ground truth file (.xml/.txt); auto-detected when omitted")
@@ -1555,7 +1653,7 @@ def main(argv=None):
         return
 
     # --- GT ---
-    if stage in ("all", "gt", "pred", "pages", "lines"):
+    if stage in ("all", "gt", "pred", "concat", "pages", "lines"):
         gt_path = resolve_gt_path(a.ms_id, data_dir, a.gt)
         fmt = detect_format(gt_path, a.gt_format)
         gt_meta = build_gt(a.ms_id, gt_path, fmt, a.page_marker_regex, gt_dir, a.force)
@@ -1588,7 +1686,7 @@ def main(argv=None):
                    force_ocr=a.force_ocr, quiet=a.quiet)
 
     # --- PRED ---
-    if stage in ("all", "pred", "pages", "lines"):
+    if stage in ("all", "pred", "concat", "pages", "lines"):
         if stage != "all":
             ensure_not_text(a.ms_id, data_dir, after_ocr=True, quiet=a.quiet)
         pred_meta = build_pred(a.ms_id, drafts_dir, pred_dir,
@@ -1596,17 +1694,25 @@ def main(argv=None):
     if stage == "pred":
         return
 
+    # --- CONCAT: concatenate PRED pages per GT page using page map ---
+    pred_meta_for_align = pred_meta
+    if stage in ("all", "concat", "pages", "lines") and a.page_map:
+        concat_meta = build_pred_concat(pred_meta, Path(a.page_map), pred_dir, gt_meta, a.force)
+        pred_meta_for_align = concat_meta
+    if stage == "concat":
+        return
+
     # --- suspect pages ---
-    suspects = detect_suspects(data_dir, pred_meta)
+    suspects = detect_suspects(data_dir, pred_meta_for_align)
 
     # --- Stage A: page alignment ---
-    page_result = stage_pages(a.ms_id, data_dir, gt_meta, pred_meta, suspects,
+    page_result = stage_pages(a.ms_id, data_dir, gt_meta, pred_meta_for_align, suspects,
                               a.gap_penalty, a.max_match_distance)
     if stage == "pages":
         return
 
     # --- Stages B+C: line/chunk alignment + paired dataset ---
-    summary = stage_lines(a.ms_id, data_dir, gt_meta, pred_meta, page_result,
+    summary = stage_lines(a.ms_id, data_dir, gt_meta, pred_meta_for_align, page_result,
                           a.line_gap_penalty, a.threshold, line_mode=a.line_mode)
     if not a.quiet:
         print_report(data_dir)

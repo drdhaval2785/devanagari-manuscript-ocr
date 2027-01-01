@@ -1032,7 +1032,11 @@ def run_pool_training(
     segmenter: str = "seg_torch",
     passes: int = 40,
     per_pass: int = 3000,
-    holdout: int = 1
+    holdout: int = 1,
+    lrate: float = None,
+    lag: int = 8,
+    lr_every: int = 3,
+    exact_quota: bool = False
 ):
     """Run pooled training to create new model."""
     # Resolve base model path
@@ -1049,6 +1053,7 @@ def run_pool_training(
     print(f"    Base model: {base_model_path}")
     print(f"    Manuscripts: {', '.join(all_ms_ids)}")
     print(f"    Passes: {passes}, Per pass: {per_pass}, Holdout: {holdout}")
+    print(f"    LR: {lrate if lrate is not None else 'default (3e-4)'}; lag: {lag} passes without gain; LR halved after {lr_every} flat passes; exact quota: {exact_quota}")
     
     # Call msocr.recognizer.pool
     pool(
@@ -1059,6 +1064,10 @@ def run_pool_training(
         passes=passes,
         per_pass=per_pass,
         holdout=holdout,
+        lrate=lrate,
+        lag=lag,
+        lr_every=lr_every,
+        exact_quota=exact_quota,
     )
     
     print(f"  Training complete. Model saved as {new_model_name}")
@@ -1362,6 +1371,14 @@ Examples:
                     help="Training passes (default: 40)")
     ap.add_argument("--per-pass", type=int, default=3000,
                     help="Lines per pass (default: 3000)")
+    ap.add_argument("--lrate", type=float, default=None,
+                    help="Learning rate to start at (default: 3e-4 for pool)")
+    ap.add_argument("--lag", type=int, default=8,
+                    help="Stop after this many passes without gain (default: 8)")
+    ap.add_argument("--lr-every", type=int, default=3,
+                    help="Halve the learning rate after this many passes without gain (default: 3)")
+    ap.add_argument("--exact-quota", action="store_true",
+                    help="Use all available lines per manuscript per pass (instead of the per-pass quota)")
     ap.add_argument("--holdout", type=int, default=1,
                     help="Holdout pages per manuscript (default: 1)")
     ap.add_argument("--segmenter", default="seg_torch",
@@ -1454,6 +1471,10 @@ Examples:
             passes=args.passes,
             per_pass=args.per_pass,
             holdout=args.holdout,
+            lrate=args.lrate,
+            lag=args.lag,
+            lr_every=args.lr_every,
+            exact_quota=args.exact_quota,
         )
         
     else:
@@ -1577,6 +1598,10 @@ Examples:
             passes=args.passes,
             per_pass=args.per_pass,
             holdout=args.holdout,
+            lrate=args.lrate,
+            lag=args.lag,
+            lr_every=args.lr_every,
+            exact_quota=args.exact_quota,
         )
         
         # Update TSV registry

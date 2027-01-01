@@ -263,3 +263,9 @@ MANUSCRIPTS["MM_103"] = {
     "commentary": "sharada",
     "tei": TRAINING / "midf" / "MM_103.xml",
 }
+MANUSCRIPTS["DP_501"] = {
+    "images": DATA / "DP_501",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
