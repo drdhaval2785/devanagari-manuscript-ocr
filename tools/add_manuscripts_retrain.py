@@ -5,17 +5,20 @@ Incremental Training Pipeline: Add New Manuscripts and Retrain
 This script takes a base recognizer model, base segmenter model, base language model,
 and new manuscripts to produce a new trained recognizer model.
 
-Usage:
+Usage (paired-lines mode):
     python tools/add_manuscripts_retrain.py \
         --base-recogniser-model pool4b \
-        --base-segmenter-model tseg2 \
+        --base-segmenter-model seg_torch \
         --base-language-model "lexica:0.7,own:0.3" \
-        --new-recogniser-model-name pool4b_plus_new \
-        --new-manuscripts-added "NEW_MS_001:pg01,NEW_MS_002:pg03" \
-        --new-manuscript-storage-directory /path/to/new/manuscripts
+        --new-recogniser-model-name pool6 \
+        --paired-lines-dir /path/to/RTJ_5291 \
+        --paired-lines-manuscripts RTJ_5291 \
+        --passes 40 \
+        --per-pass 3000 \
+        --holdout 1
 
-The new manuscripts must have matching <MAN_ID>.pdf and <MAN_ID>.xml files
-in the storage directory.
+The --paired-lines-dir mode skips PDF/XML processing and uses existing
+paired_lines.jsonl + lines/pred/ + seg_torch/ data directly.
 """
 
 import argparse
@@ -77,7 +80,7 @@ def get_base_model_manuscripts(base_model: str, tsv_path: Path = None) -> List[s
     Get manuscript list for a base model from the TSV registry.
     
     Args:
-        base_model: Model name (e.g., "sharada14", "pool4b")
+        base_model: Model name (e.g., "sharada", "pool4b")
         tsv_path: Path to scripts_models.tsv (default: config/scripts_models.tsv)
     
     Returns:
@@ -114,7 +117,7 @@ def update_scripts_models_tsv(script: str, model_number: str, manuscript_list: L
     
     Args:
         script: Script type (e.g., "sharada", "devanagari")
-        model_number: Model name (e.g., "sharada15")
+        model_number: Model name (e.g., "pool6")
         manuscript_list: List of manuscript IDs
         tsv_path: Path to scripts_models.tsv (default: config/scripts_models.tsv)
     """
@@ -225,18 +228,12 @@ def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str, limit_pages: Opt
     """
     Split PDF into JPG pages from start_page onwards.
     Returns the number of pages extracted.
-    
-    The start_page (e.g., "pg03") indicates the pgNN name for the FIRST extracted page.
-    So if start_page="pg03", the first extracted page (PDF page 3) becomes pg03.jpg,
-    the second becomes pg04.jpg, etc.  limit_pages, when given, stops after that many
-    pages (normally the number of transcribed folios in the XML) instead of extracting
-    the rest of a long PDF.
     """
     pdf_path = ms_dir / f"{ms_id}.pdf"
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
     
-    # Parse start page number from "pgNN" format - this is the pgNN for the first extracted page
+    # Parse start page number from "pgNN" format - this is the pgNN name for the first extracted page
     start_pg_num = int(re.search(r"(\d+)", start_page).group(1)) if re.search(r"(\d+)", start_page) else 1
     
     # Also need the PDF page number to start extraction from
@@ -263,8 +260,7 @@ def split_pdf_to_jpg(ms_id: str, ms_dir: Path, start_page: str, limit_pages: Opt
     out_prefix = ms_dir / ms_id
     subprocess.run([
         "pdftoppm", "-jpeg",
-        "-r", "200",          # same 200 dpi the manuscript line data is cut from; at the
-                              # 150 dpi default tseg missed/fragmented MM_104's bottom line
+        "-r", "200",
         "-f", str(pdf_start_page),
         "-l", str(end_page),
         str(pdf_path), str(out_prefix)
@@ -299,7 +295,7 @@ def extract_ground_truth_from_xml(ms_id: str, ms_dir: Path, start_page: str, num
     E.g., if start_page="pg03" and XML has folios [1v, 2r, 2v, 3r, 3v],
     they map to pg03, pg04, pg05, pg06, pg07 respectively.
     
-    Returns list of pgNN page names that have XML ground truth.
+    Returns list of pgNN page names that have ground truth.
     """
     from lxml import etree
     import re
@@ -917,7 +913,6 @@ def register_manuscript_in_config(ms_id: str, script: str = "sharada"):
     "commentary": "{script}",
     "tei": TRAINING / "midf" / "{ms_id}.xml",
 }}
-
 '''
     
     # Insert before the last non-empty line
@@ -1070,8 +1065,254 @@ def run_pool_training(
 
 
 # =============================================================================
-# MAIN PIPELINE
+# NEW: PAIRED-LINES MODE
 # =============================================================================
+
+def create_training_lines_from_paired_lines(ms_id: str, data_dir: Path, segmenter: str = "seg_torch"):
+    """
+    Create training line images from existing paired_lines.jsonl data.
+    
+    This function:
+    1. Reads paired_lines.jsonl which contains (image, gt_text, pred_text, distance, suspect, pred_page, gt_page, gt_label, gt_line, gt_line_end)
+    2. Splits pages into train/val/test (60/20/20)
+    3. Copies line images from lines/pred/ to lines_seg_torch/{train,val,test}/
+    4. Writes .gt.txt files for each line
+    5. Creates split files for pool training
+    
+    The paired_lines.jsonl format (from align_gt_from_different_source.py):
+    - image: filename like "005291_00001_1_01.png"
+    - gt_text: ground truth text
+    - pred_text: predicted text  
+    - distance: Levenshtein distance (normalized)
+    - suspect: boolean flag
+    - pred_page: predicted page id like "pg001"
+    - gt_page: ground truth page id like "pg001"
+    - gt_label: ground truth label like "0001_1"
+    - gt_line: line index within page
+    - gt_line_end: end index
+    
+    Note: seg_torch JSONs use image-based naming (e.g., 005291_00001_1.json)
+    but pages use pgNN naming (e.g., pg001). This function maps between them.
+    """
+    print(f"  Creating training lines from paired-lines data for {ms_id}...")
+    
+    paired_path = data_dir / "paired_lines.jsonl"
+    if not paired_path.exists():
+        raise FileNotFoundError(f"paired_lines.jsonl not found: {paired_path}")
+    
+    # Read paired lines
+    with open(paired_path, "r", encoding="utf-8") as f:
+        paired_lines = [json.loads(l) for l in f]
+    
+    print(f"    Read {len(paired_lines)} paired lines")
+    
+    # Group by gt_page
+    by_page = {}
+    for l in paired_lines:
+        gt_page = l["gt_page"]
+        if gt_page not in by_page:
+            by_page[gt_page] = []
+        by_page[gt_page].append(l)
+    
+    # Sort each page's lines by gt_line
+    for gt_page in by_page:
+        by_page[gt_page].sort(key=lambda x: x["gt_line"])
+    
+    # Split pages into train/val/test (60/20/20)
+    pages = sorted(by_page.keys())
+    import random
+    random.seed(85885)
+    random.shuffle(pages)
+    
+    n = len(pages)
+    n_train = int(n * 0.6)
+    n_val = int(n * 0.2)
+    n_test = n - n_train - n_val
+    
+    train_pages = set(pages[:n_train])
+    val_pages = set(pages[n_train:n_train + n_val])
+    test_pages = set(pages[n_train + n_val:])
+    
+    print(f"    Split {n} pages: train={len(train_pages)}, val={len(val_pages)}, test={len(test_pages)}")
+    
+    # Create output directories: lines_{segmenter}/{train,val/test}/
+    ms_dir = data_dir  # data_dir is already the manuscript directory
+    seg_dir = ms_dir / "seg_torch"
+    # seg_dir should already exist with segmentation JSONs
+    
+    lines_dir = ms_dir / f"lines_{segmenter}"
+    (lines_dir / "train").mkdir(parents=True, exist_ok=True)
+    (lines_dir / "val").mkdir(parents=True, exist_ok=True)
+    (lines_dir / "test").mkdir(parents=True, exist_ok=True)
+    
+    # pagexml_dir for split files
+    pagexml_dir = ms_dir / f"pagexml_{segmenter}"
+    pagexml_dir.mkdir(exist_ok=True)
+    
+    # Source of line images: lines/pred/
+    pred_lines_dir = ms_dir / "lines" / "pred"
+    if not pred_lines_dir.exists():
+        raise FileNotFoundError(f"Prediction line images not found at {pred_lines_dir}")
+    
+    # Build mapping from gt_page (pgNN) to seg_torch JSON filename
+    # seg_torch JSONs use image-based naming like 005291_00001_1.json
+    # pg001 -> 005291_00001_1.json (extract prefix from first image of that page)
+    page_to_seg_json = {}
+    for gt_page in by_page:
+        # Get the first line's image to determine the seg JSON name
+        first_line = by_page[gt_page][0]
+        first_img = first_line["image"]
+        # Extract prefix: 005291_00001_1 from 005291_00001_1_01.png
+        prefix = first_img.rsplit("_", 1)[0]
+        seg_json_name = f"{prefix}.json"
+        page_to_seg_json[gt_page] = seg_dir / seg_json_name
+    
+    accepted = 0
+    total_lines = 0
+    
+    # Track pages per split for split files
+    train_pages_list = []
+    val_pages_list = []
+    test_pages_list = []
+    
+    # Process each page
+    for page in sorted(by_page.keys()):
+        gt_page_lines = by_page[page]
+        
+        # Determine split
+        if page in train_pages:
+            split = "train"
+            train_pages_list.append(page)
+        elif page in val_pages:
+            split = "val"
+            val_pages_list.append(page)
+        elif page in test_pages:
+            split = "test"
+            test_pages_list.append(page)
+        else:
+            split = "train"
+            train_pages_list.append(page)
+        
+        # Get segmentation JSON for this page using the mapping
+        seg_path = page_to_seg_json.get(page)
+        if seg_path is None or not seg_path.exists():
+            print(f"    {page}: no segmentation JSON found, skipping")
+            continue
+        
+        # Load segmentation to get baseline/outline data
+        with open(seg_path, "r", encoding="utf-8") as f:
+            seg_data = json.load(f)
+        
+        # Build a lookup from GT line number (n) to GT text
+        gt_by_n = {}
+        for gt in gt_page_lines:
+            gt_by_n[gt["gt_line"]] = gt["gt_text"]
+        
+        # Process each line
+        for l in gt_page_lines:
+            gt_line_num = l["gt_line"]
+            gt_text = gt_by_n[gt_line_num]
+            image_filename = l["image"]
+            
+            # Copy line image from lines/pred/
+            pred_line_path = pred_lines_dir / image_filename
+            if not pred_line_path.exists():
+                print(f"    {page}: prediction line image not found: {image_filename}, skipping")
+                break
+            
+            # Copy line image to split directory
+            line_filename = f"{page}_{gt_line_num:02d}.png"
+            shutil.copy2(pred_line_path, lines_dir / split / line_filename)
+            
+            # Save ground truth text file
+            gt_filename = f"{page}_{gt_line_num:02d}.gt.txt"
+            (lines_dir / split / gt_filename).write_text(gt_text, encoding="utf-8")
+            
+            # Create PAGE XML entry for this line
+            # Find segmentation data for this page
+            page_seg_lines = seg_data.get("lines", [])
+            
+            # Find the matching line in segmentation
+            line_info = None
+            for sl in page_seg_lines:
+                if sl.get("id") == f"tseg_{gt_line_num}" or sl.get("id") == f"l{gt_line_num}":
+                    line_info = sl
+                    break
+            
+            # If not found by id, try to find by position/order
+            if line_info is None and len(page_seg_lines) > gt_line_num:
+                line_info = page_seg_lines[gt_line_num] if gt_line_num < len(page_seg_lines) else None
+            
+            # Build PAGE XML fragment
+            if line_info:
+                baseline = line_info.get("baseline", [[209, 236], [526, 240], [856, 249], [1147, 251], [1398, 251], [1940, 244], [2072, 247], [2155, 245]])
+                outline = line_info.get("boundary", [])
+                if not outline:
+                    # Use baseline as outline approximation
+                    outline = baseline
+                
+                baseline_str = " ".join(f"{p[0]},{p[1]}" for p in baseline)
+                outline_str = " ".join(f"{p[0]},{p[1]}" for p in outline) if outline else baseline_str
+            else:
+                # Default baseline for Devanagari
+                baseline = [[209, 236], [526, 240], [856, 249], [1147, 251], [1398, 251], [1940, 244], [2072, 247], [2155, 245]]
+                outline = baseline
+                baseline_str = " ".join(f"{p[0]},{p[1]}" for p in baseline)
+                outline_str = " ".join(f"{p[0]},{p[1]}" for p in outline) if outline else baseline_str
+            
+            # Write PAGE XML
+            xml_path = pagexml_dir / f"{page}.xml"
+            xml_content = f'''<?xml version="1.0" encoding="UTF-8"?>
+<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2013-07-15">
+  <Page imageFilename="{page}.jpg" imageWidth="1200" imageHeight="1600">
+    <TextRegion type="paragraph" id="r0">
+      <TextLine id="l{gt_line_num}">
+        <Baseline points="{baseline_str}"/>
+        <Coords points="{outline_str}"/>
+        <TextEquiv><Unicode>{gt_text}</Unicode></TextEquiv>
+      </TextLine>
+    </TextRegion>
+  </Page>
+</PcGts>'''
+            xml_path.write_text(xml_content, encoding="utf-8")
+            
+            accepted += 1
+            total_lines += 1
+    
+    print(f"    Pages accepted: {accepted} ({total_lines} lines)")
+    
+    # Create split files for pool training (train_seg_torch.txt, val_seg_torch.txt, test_seg_torch.txt)
+    # These list the pagexml XML files
+    split_pages = {
+        "train": train_pages_list,
+        "val": val_pages_list,
+        "test": test_pages_list,
+    }
+    for split_name, page_set in split_pages.items():
+        split_file = ms_dir / f"{split_name}_{segmenter}.txt"
+        with open(split_file, "w") as f:
+            for page in sorted(page_set):
+                f.write(f"{pagexml_dir.name}/{page}.xml\n")
+        print(f"    Created {split_file} with {len(page_set)} pages")
+    
+    # Also create a summary file
+    summary = {
+        "manuscript": ms_id,
+        "total_paired_lines": len(paired_lines),
+        "total_pages": n,
+        "train_pages": len(train_pages_list),
+        "val_pages": len(val_pages_list),
+        "test_pages": len(test_pages_list),
+        "total_lines": total_lines,
+        "segmenter": segmenter,
+    }
+    summary_path = ms_dir / "paired_lines_training_summary.json"
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False)
+    print(f"    Created summary: {summary_path}")
+    
+    return accepted, total_lines
+
 
 def main():
     ap = argparse.ArgumentParser(
@@ -1079,7 +1320,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Add new Devanagari manuscripts to pool4b
+  # Add new Devanagari manuscripts to pool4b (original mode)
   python tools/add_manuscripts_retrain.py \\
       --base-recogniser-model pool4b \\
       --base-segmenter-model tseg2 \\
@@ -1088,28 +1329,32 @@ Examples:
       --new-manuscripts-added "NEW_MS_001:pg01,NEW_MS_002:pg03" \\
       --new-manuscript-storage-directory /data/new_manuscripts
 
-  # Add new Sharada manuscripts to sharada14
+  # Add RTJ_5291 using paired-lines mode (segmentation already done)
   python tools/add_manuscripts_retrain.py \\
-      --base-recogniser-model sharada14 \\
-      --base-segmenter-model tseg2 \\
+      --base-recogniser-model pool4b \\
+      --base-segmenter-model seg_torch \\
       --base-language-model "lexica:0.7,own:0.3" \\
-      --new-recogniser-model-name sharada14_v2 \\
-      --new-manuscripts-added "SH_001:pg01" \\
-      --new-manuscript-storage-directory /data/new_manuscripts
+      --new-recogniser-model-name pool6 \
+      --paired-lines-dir data/RTJ_5291 \
+      --paired-lines-manuscripts RTJ_5291 \\
+      --passes 40 \\
+      --per-pass 3000 \
+      --holdout 1
         """
     )
     
-    ap.add_argument("--base-recogniser-model", required=True,
+    # Original mode arguments
+    ap.add_argument("--base-recogniser-model", required=False,
                     help="Base recogniser model name (e.g., pool4b, sharada14)")
-    ap.add_argument("--base-segmenter-model", default="tseg2",
-                    help="Base segmenter model (default: tseg2)")
+    ap.add_argument("--base-segmenter-model", default="seg_torch",
+                    help="Base segmenter model (default: seg_torch)")
     ap.add_argument("--base-language-model", default="lexica:0.7,own:0.3",
                     help="Language model spec (default: lexica:0.7,own:0.3)")
-    ap.add_argument("--new-recogniser-model-name", required=True,
+    ap.add_argument("--new-recogniser-model-name", required=False,
                     help="Name for the new trained model")
-    ap.add_argument("--new-manuscripts-added", required=True,
+    ap.add_argument("--new-manuscripts-added", required=False,
                     help="Comma-separated MAN_ID:START_PAGE pairs (e.g., MS_001:pg01,MS_002:pg03)")
-    ap.add_argument("--new-manuscript-storage-directory", required=True,
+    ap.add_argument("--new-manuscript-storage-directory", required=False,
                     help="Directory containing <MAN_ID>.pdf and <MAN_ID>.xml files")
     ap.add_argument("--threshold", type=float, default=0.40,
                     help="Levenshtein distance threshold (default: 0.40)")
@@ -1126,141 +1371,228 @@ Examples:
     ap.add_argument("--dry-run", action="store_true",
                     help="Show what would be done without executing")
     
+    # New paired-lines mode arguments
+    ap.add_argument("--paired-lines-dir", required=False,
+                    help="Directory containing paired_lines.jsonl, lines/pred/, and seg_torch/ (for incremental training)")
+    ap.add_argument("--paired-lines-manuscripts", required=False,
+                    help="Comma-separated manuscript IDs to include from paired-lines data")
+    
     args = ap.parse_args()
     
-    # Parse inputs
-    new_manuscripts = parse_manuscript_list(args.new_manuscripts_added)
-    storage_dir = Path(args.new_manuscript_storage_directory).resolve()
-    language_model = parse_language_model(args.base_language_model)
-    
+    # Print arguments
     print("=" * 60)
     print("INCREMENTAL TRAINING PIPELINE")
     print("=" * 60)
-    print(f"Base recogniser: {args.base_recogniser_model}")
-    print(f"Base segmenter: {args.base_segmenter_model}")
-    print(f"Language model: {args.base_language_model}")
-    print(f"New model name: {args.new_recogniser_model_name}")
-    print(f"New manuscripts: {new_manuscripts}")
-    print(f"Storage dir: {storage_dir}")
-    print(f"Threshold: {args.threshold}")
-    print(f"Training: passes={args.passes}, per_pass={args.per_pass}, holdout={args.holdout}")
-    print()
     
-    if args.dry_run:
-        print("DRY RUN - No operations will be performed")
-        return
+    # Determine which mode we're in
+    using_paired_lines = args.paired_lines_dir is not None
     
-    # Track all manuscript IDs for pooled training
-    all_ms_ids = []
-    
-    # Load existing manuscripts from base model's TSV registry
-    base_manuscripts = get_base_model_manuscripts(args.base_recogniser_model)
-    all_ms_ids.extend(base_manuscripts)
-    if base_manuscripts:
-        print(f"Base model manuscripts: {base_manuscripts}")
-    
-    # Process each new manuscript
-    for ms_id, start_page in new_manuscripts:
-        print(f"\n{'='*60}")
-        print(f"PROCESSING NEW MANUSCRIPT: {ms_id} (start: {start_page})")
-        print(f"{'='*60}")
+    if using_paired_lines:
+        print(f"PAIRED-LINES MODE: --paired-lines-dir={args.paired_lines_dir}")
+        print(f"Manuscripts: {args.paired_lines_manuscripts}")
         
-        ms_dir = DATA / ms_id
+        # Parse manuscripts list
+        manuscripts = args.paired_lines_manuscripts.split(",") if args.paired_lines_manuscripts else []
         
-        # Step 1: Copy PDF and XML
-        print(f"\n[1/10] Copying manuscript files...")
-        copy_manuscript_files(ms_id, storage_dir, ms_dir)
+        # Set up paths
+        data_dir = Path(args.paired_lines_dir).resolve()
+        print(f"Data directory: {data_dir}")
         
-        # Step 2: Split PDF to JPG (only the pages the XML transcribes)
-        print(f"\n[2/10] Splitting PDF to JPG pages...")
-        n_folios = count_xml_folios(ms_dir / f"{ms_id}.xml")
-        num_pages = split_pdf_to_jpg(ms_id, ms_dir, start_page, limit_pages=n_folios or None)
-        if num_pages == 0:
-            print(f"  ERROR: No pages extracted, skipping {ms_id}")
-            continue
+        # Parse language model
+        language_model = parse_language_model(args.base_language_model)
         
-        # Step 3: Register manuscript in config
-        print(f"\n[3/10] Registering manuscript in config.py...")
-        register_manuscript_in_config(ms_id, args.script or "sharada")
+        # Register RTJ_5291 in config if not already
+        ms_id = manuscripts[0] if manuscripts else "RTJ_5291"
+        if ms_id not in MANUSCRIPTS:
+            register_manuscript_in_config(ms_id, "devanagari")
+        else:
+            print(f"  {ms_id} already registered in config.py")
         
-        # Also update in-memory MANUSCRIPTS dict for immediate use
+        # Add to in-memory MANUSCRIPTS
         if ms_id not in MANUSCRIPTS:
             MANUSCRIPTS[ms_id] = {
                 "images": DATA / ms_id,
-                "image_name": _image_name_pg,
-                "text": args.script or "sharada",
-                "commentary": args.script or "sharada",
+                "image_name": "_image_name_pg",
+                "text": "devanagari",
+                "commentary": "devanagari",
                 "tei": Path("/Users/Shared/drdhaval2785/training_data/midf") / f"{ms_id}.xml",
             }
             print(f"  Added {ms_id} to in-memory MANUSCRIPTS registry")
         
-        # Step 4: Extract ground truth from XML
-        print(f"\n[4/10] Extracting ground truth from XML...")
-        pg_pages_with_gt = extract_ground_truth_from_xml(ms_id, ms_dir, start_page, num_pages)
+        # Create training lines from paired-lines data
+        print(f"\n[1/5] Creating training lines from paired-lines data...")
+        create_training_lines_from_paired_lines(ms_id, data_dir, args.segmenter)
         
-        # Step 5: Segment pages (only those with XML ground truth)
-        print(f"\n[5/10] Segmenting pages with {args.base_segmenter_model}...")
-        run_segmentation(ms_id, ms_dir, args.base_segmenter_model, pg_pages_with_gt)
+        # Update scripts_models.tsv with the new model
+        # First, get existing base model manuscripts
+        all_ms_ids = []
+        if args.base_recogniser_model:
+            base_manuscripts = get_base_model_manuscripts(args.base_recogniser_model)
+            all_ms_ids.extend(base_manuscripts)
+            print(f"Base model manuscripts: {base_manuscripts}")
         
-        # Step 6: Run base model prediction (only those with XML ground truth)
-        print(f"\n[6/10] Running base model prediction...")
-        run_prediction(ms_id, ms_dir, args.base_recogniser_model, language_model, pg_pages_with_gt)
+        # Add the new manuscript(s)
+        for ms in manuscripts:
+            if ms not in all_ms_ids:
+                all_ms_ids.append(ms)
         
-        # Step 7: Levenshtein alignment and build gt_lines.jsonl
-        print(f"\n[7/10] Building gt_lines.jsonl with Levenshtein alignment...")
-        build_gt_lines_jsonl(ms_id, ms_dir, args.threshold, gt_source="gt_lines")
+        # Create new model name
+        new_model_name = args.new_recogniser_model_name or f"pool6"
         
-        # Step 8: Split pages train/val/test
-        print(f"\n[8/10] Splitting pages train/val/test (60/20/20)...")
-        split_pages_train_val_test(ms_id, ms_dir)
+        # Update TSV
+        script_type = "devanagari"
+        update_scripts_models_tsv(script_type, new_model_name, all_ms_ids)
         
-        # Step 9: Create training line images (alignment)
-        print(f"\n[9/10] Creating training line images from alignment...")
-        run_alignment_for_training(ms_id, ms_dir, "seg_torch")
-        
-        # Step 10: Update plot config
-        print(f"\n[10/10] Updating plot_levenshtein_unified.py config...")
-        update_plot_config(ms_id, num_pages)
-        
-        # Add to list for pooled training (do not duplicate an ID already in the base model list)
-        if ms_id not in all_ms_ids:
-            all_ms_ids.append(ms_id)
-        
-        print(f"\nCompleted processing {ms_id}")
-    
-    # Pooled training
-    print(f"\n{'='*60}")
-    print(f"POOLED TRAINING: {args.new_recogniser_model_name}")
-    print(f"{'='*60}")
-    print(f"\n[10/10] Training new model with all manuscripts...")
-    print(f"    Total manuscripts: {len(all_ms_ids)}")
-    print(f"    Manuscripts: {', '.join(all_ms_ids)}")
-    
-    run_pool_training(
-        new_model_name=args.new_recogniser_model_name,
-        base_model=args.base_recogniser_model,
-        all_ms_ids=all_ms_ids,
-        language_model=language_model,
-        segmenter=args.segmenter,
-        passes=args.passes,
-        per_pass=args.per_pass,
-        holdout=args.holdout,
-    )
-    
-    # Update TSV registry
-    if args.script:
-        print(f"\nUpdating scripts_models.tsv...")
-        update_scripts_models_tsv(
-            script=args.script,
-            model_number=args.new_recogniser_model_name,
-            manuscript_list=all_ms_ids,
+        # Run pooled training
+        print(f"\n[2/5] Running pooled training...")
+        run_pool_training(
+            new_model_name=new_model_name,
+            base_model=args.base_recogniser_model,
+            all_ms_ids=all_ms_ids,
+            language_model=language_model,
+            segmenter=args.segmenter,
+            passes=args.passes,
+            per_pass=args.per_pass,
+            holdout=args.holdout,
         )
-    
-    print(f"\n{'='*60}")
-    print(f"PIPELINE COMPLETE!")
-    print(f"New model: {args.new_recogniser_model_name}")
-    print(f"Manuscripts used: {', '.join(all_ms_ids)}")
-    print(f"{'='*60}")
+        
+    else:
+        # Original mode - process each new manuscript
+        print(f"ORIGINAL MODE: --base-recogniser-model={args.base_recogniser_model}")
+        
+        # Parse inputs
+        new_manuscripts = parse_manuscript_list(args.new_manuscripts_added)
+        storage_dir = Path(args.new_manuscript_storage_directory).resolve()
+        language_model = parse_language_model(args.base_language_model)
+        
+        print("=" * 60)
+        print("INCREMENTAL TRAINING PIPELINE")
+        print("=" * 60)
+        print(f"Base recogniser: {args.base_recogniser_model}")
+        print(f"Base segmenter: {args.base_segmenter_model}")
+        print(f"Language model: {args.base_language_model}")
+        print(f"New model name: {args.new_recogniser_model_name}")
+        print(f"New manuscripts: {new_manuscripts}")
+        print(f"Storage dir: {storage_dir}")
+        print(f"Threshold: {args.threshold}")
+        print(f"Training: passes={args.passes}, per_pass={args.per_pass}, holdout={args.holdout}")
+        print()
+        
+        if args.dry_run:
+            print("DRY RUN - No operations will be performed")
+            return
+        
+        # Track all manuscript IDs for pooled training
+        all_ms_ids = []
+        
+        # Load existing manuscripts from base model's TSV registry
+        base_manuscripts = get_base_model_manuscripts(args.base_recogniser_model)
+        all_ms_ids.extend(base_manuscripts)
+        if base_manuscripts:
+            print(f"Base model manuscripts: {base_manuscripts}")
+        
+        # Process each new manuscript
+        for ms_id, start_page in new_manuscripts:
+            print(f"\n{'='*60}")
+            print(f"PROCESSING NEW MANUSCRIPT: {ms_id} (start: {start_page})")
+            print(f"{'='*60}")
+            
+            ms_dir = DATA / ms_id
+            
+            # Step 1: Copy PDF and XML
+            print(f"\n[1/10] Copying manuscript files...")
+            copy_manuscript_files(ms_id, storage_dir, ms_dir)
+            
+            # Step 2: Split PDF to JPG (only the pages the XML transcribes)
+            print(f"\n[2/10] Splitting PDF to JPG pages...")
+            n_folios = count_xml_folios(ms_dir / f"{ms_id}.xml")
+            num_pages = split_pdf_to_jpg(ms_id, ms_dir, start_page, limit_pages=n_folios or None)
+            if num_pages == 0:
+                print(f"  ERROR: No pages extracted, skipping {ms_id}")
+                continue
+            
+            # Step 3: Register manuscript in config
+            print(f"\n[3/10] Registering manuscript in config.py...")
+            register_manuscript_in_config(ms_id, args.script or "sharada")
+            
+            # Also update in-memory MANUSCRIPTS dict for immediate use
+            if ms_id not in MANUSCRIPTS:
+                MANUSCRIPTS[ms_id] = {
+                    "images": DATA / ms_id,
+                    "image_name": _image_name_pg,
+                    "text": args.script or "sharada",
+                    "commentary": args.script or "sharada",
+                    "tei": Path("/Users/Shared/drdhaval2785/training_data/midf") / f"{ms_id}.xml",
+                }
+                print(f"  Added {ms_id} to in-memory MANUSCRIPTS registry")
+            
+            # Step 4: Extract ground truth from XML
+            print(f"\n[4/10] Extracting ground truth from XML...")
+            pg_pages_with_gt = extract_ground_truth_from_xml(ms_id, ms_dir, start_page, num_pages)
+            
+            # Step 5: Segment pages (only those with XML ground truth)
+            print(f"\n[5/10] Segmenting pages with {args.base_segmenter_model}...")
+            run_segmentation(ms_id, ms_dir, args.base_segmenter_model, pg_pages_with_gt)
+            
+            # Step 6: Run base model prediction (only those with XML ground truth)
+            print(f"\n[6/10] Running base model prediction...")
+            run_prediction(ms_id, ms_dir, args.base_recogniser_model, language_model, pg_pages_with_gt)
+            
+            # Step 7: Levenshtein alignment and build gt_lines.jsonl
+            print(f"\n[7/10] Building gt_lines.jsonl with Levenshtein alignment...")
+            build_gt_lines_jsonl(ms_id, ms_dir, args.threshold, gt_source="gt_lines")
+            
+            # Step 8: Split pages train/val/test
+            print(f"\n[8/10] Splitting pages train/val/test (60/20/20)...")
+            split_pages_train_val_test(ms_id, ms_dir)
+            
+            # Step 9: Create training line images (alignment)
+            print(f"\n[9/10] Creating training line images from alignment...")
+            run_alignment_for_training(ms_id, ms_dir, "seg_torch")
+            
+            # Step 10: Update plot config
+            print(f"\n[10/10] Updating plot_levenshtein_unified.py config...")
+            update_plot_config(ms_id, num_pages)
+            
+            # Add to list for pooled training (do not duplicate an ID already in the base model list)
+            if ms_id not in all_ms_ids:
+                all_ms_ids.append(ms_id)
+            
+            print(f"\nCompleted processing {ms_id}")
+        
+        # Pooled training
+        print(f"\n{'='*60}")
+        print(f"POOLED TRAINING: {args.new_recogniser_model_name}")
+        print(f"{'='*60}")
+        print(f"\n[10/10] Training new model with all manuscripts...")
+        print(f"    Total manuscripts: {len(all_ms_ids)}")
+        print(f"    Manuscripts: {', '.join(all_ms_ids)}")
+        
+        run_pool_training(
+            new_model_name=args.new_recogniser_model_name,
+            base_model=args.base_recogniser_model,
+            all_ms_ids=all_ms_ids,
+            language_model=language_model,
+            segmenter=args.segmenter,
+            passes=args.passes,
+            per_pass=args.per_pass,
+            holdout=args.holdout,
+        )
+        
+        # Update TSV registry
+        if args.script:
+            print(f"\nUpdating scripts_models.tsv...")
+            update_scripts_models_tsv(
+                script=args.script,
+                model_number=args.new_recogniser_model_name,
+                manuscript_list=all_ms_ids,
+            )
+        
+        print(f"\n{'='*60}")
+        print(f"PIPELINE COMPLETE!")
+        print(f"New model: {args.new_recogniser_model_name}")
+        print(f"Manuscripts used: {', '.join(all_ms_ids)}")
+        print(f"{'='*60}")
 
 
 if __name__ == "__main__":
