@@ -373,6 +373,7 @@ def ink_errors(net, chars, lines):
         ink = lum < 0.72 * np.median(lum)
         red = ink & (r - np.maximum(g, b) > 45)
         read, pos = read_pos(net, chars, crop)
+        read = read.replace(" ", "")
         if not read:
             continue
         half = crop.size[0] / len(read) * 0.6
@@ -448,9 +449,10 @@ def page_result(ms, image, pdf_page, gt_path, seg, model, others, lm=None, widen
                     crop = Image.open(tmp / got[i]["file"])
                     crop.load()
                     base, poly = geo[box][i]
-                    ln.update(read=got[i]["text"], conf=got[i]["conf"], crop=crop,
+                    read_text = got[i]["text"].replace(" ", "")
+                    ln.update(read=read_text, conf=got[i]["conf"], crop=crop,
                               base=[list(map(float, p)) for p in base], poly=[list(map(float, p)) for p in poly])
-                    ln["others"] = [read_line(o["net"], o["chars"], crop, o["lm"])[0] for o in others]
+                    ln["others"] = [read_line(o["net"], o["chars"], crop, o["lm"])[0].replace(" ", "") for o in others]
                 if j is not None:
                     ln["truth"] = want[j]
                 lines.append(ln)
@@ -566,9 +568,29 @@ def pct(eb):
     return f"<b>{100 * eb[0] / max(1, eb[1]):.1f} %</b>"
 
 
+def _load_split_info(ms):
+    """Load train/val/test split information for a manuscript."""
+    from .config import ms_dir
+    split_dir = ms_dir(ms) / "splits"
+    if not split_dir.exists():
+        return {}
+    split_info = {}
+    for split in ["train", "val", "test"]:
+        f = split_dir / f"{split}.txt"
+        if f.exists():
+            for page in f.read_text().strip().split():
+                split_info[page] = split
+    return split_info
+
+
 def page_html(results, meta):
     name, onames = meta["model"], meta.get("others") or []
     study = meta.get("lm_study")              # the greedy reading among the comparisons: the model's effect is marked
+    
+    # Load split information for the manuscript
+    ms_id = meta["ms"]
+    split_info = _load_split_info(ms_id)
+    
     cards, sections, hint_items = [], [], []
     top = collections.Counter()
     for p in results:
@@ -598,12 +620,21 @@ def page_html(results, meta):
             warn += f'<div class="sub warnline">{len(p["unpaired_lines"])} lines of the truth ({n} characters) have no row: not scored.</div>'
         if p["not_text"]:
             warn += '<div class="sub warnline">This page is listed as not a text page (config.not_text).</div>'
+        
+        # Add split information
+        split_label = split_info.get(pid, "unknown")
+        split_class = {"train": "split-train", "val": "split-val", "test": "split-test"}.get(split_label, "")
+        split_html = f'<div class="sub split {split_class}">Split: <b>{split_label.upper()}</b></div>' if split_label != "unknown" else ""
+        # Prominent split badge for section header
+        split_badge = f'<span class="split-badge split-{split_label}">{split_label.upper()}</span>' if split_label != "unknown" else ""
+        
         cards.append(f"""
 <a class="card" href="#{pid}">
   <div class="card-head"><span class="ms">{esc(p['ms'])} · PDF page {p['pdf_page']}</span><span class="pg">folio {folio}, side {esc(side)}</span></div>
   <div class="big">{before}<span class="now">{p['cer']:.2f}<small>% CER{' · ' + esc(name) if onames else ''}</small></span></div>
   <div class="ger">{before_g}<b>{p['ger']:.2f}</b><small>% GER, in akṣaras{(' · struck through: ' + ', '.join(esc(o) for o in onames)) if onames else ''}</small></div>
   <div class="sub">{p['n_scored']} lines scored · {p['chars']} characters, {p['aksaras']} akṣaras · {errs} akṣaras read wrong, missed or added</div>{effect}
+  {split_html}
   <div class="bar">{bar}</div>
   <ul class="legend">{legend}</ul>
   {ink_line}{warn}
@@ -665,7 +696,7 @@ def page_html(results, meta):
         rowwarn = f'<p class="warnbox">Row finder: {esc(p["warn"])}</p>' if p["warn"] else ""
         sections.append(f"""
 <section class="pg-sec" id="{pid}">
-  <h2>{esc(p['ms'])} · PDF page {p['pdf_page']} <span class="dim">· {esc(p['stem'])} · {p['cer']:.2f} % CER, {p['ger']:.2f} % GER{"".join(f" · {esc(o)} {c:.2f} %, {g:.2f} %" for o, c, g in zip(onames, p['cer_o'], p['ger_o']))}</span></h2>
+  <h2>{esc(p['ms'])} · PDF page {p['pdf_page']} {split_badge} <span class="dim">· {esc(p['stem'])} · {p['cer']:.2f} % CER, {p['ger']:.2f} % GER{"".join(f" · {esc(o)} {c:.2f} %, {g:.2f} %" for o, c, g in zip(onames, p['cer_o'], p['ger_o']))}</span></h2>
   <p class="dim small">Rows from {esc(meta['seg'])}{" (cut " + esc(meta['cut'].split(' (')[0].replace('each row ', '')) + ")" if meta.get('cut', '').startswith('each') else ""}: {esc(p['note'] or '')}. Ground truth: {esc(p['gt'])}. Each outline is the band
   cut out and read; click one to go to its line.</p>{rowwarn}
   <figure class="page"><div class="pagewrap" style="aspect-ratio:{w}/{h}">
@@ -728,6 +759,9 @@ h1{font-size:26px;margin:0 0 4px} h2{font-size:20px;margin:40px 0 6px} h3{font-s
 .was+.was{margin-left:10px}
 .ger{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums;margin:0 0 2px}.ger .was{font-size:14px}.ger small{font-size:12.5px;color:var(--dim);font-weight:400;margin-left:4px}
 .sub{font-size:13px;color:var(--dim);margin:4px 0}.sub b{color:var(--ink)}.warnline{color:var(--poor)}.redink{color:#c0392b !important}
+.sub.split{font-weight:600}.sub.split-train{color:var(--good)}.sub.split-val{color:var(--fair)}.sub.split-test{color:var(--poor)}
+.split-badge{display:inline-block;padding:4px 12px;border-radius:999px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-left:12px;vertical-align:middle}
+.split-train{background:var(--good);color:#fff}.split-val{background:var(--fair);color:#fff}.split-test{background:var(--poor);color:#fff}
 .bar{display:flex;height:10px;border-radius:5px;overflow:hidden;margin:10px 0 6px;gap:2px}.seg{display:block}
 .k-letters{background:var(--k-letters)}.k-marks{background:var(--k-marks)}.k-edge{background:var(--k-edge)}.k-punct{background:var(--k-punct)}
 .legend{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12.5px;color:var(--dim)}
@@ -847,6 +881,128 @@ def truth_file(ms, img):
     return out
 
 
+def _run_paired_lines(ms, pages, model, seg, lm, widen, out, show):
+    """Run pagediff using paired_lines.jsonl format for DP manuscripts."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from collections import defaultdict
+    import datetime
+    from .predict import model_label
+    from .recognizer import load_model
+
+    paired_path = Path(f"/Users/Shared/drdhaval2785/lexicon_manuscripts/manuscript_ocr/data/{ms}/paired_lines.jsonl")
+    if not paired_path.exists():
+        raise SystemExit(f"paired_lines.jsonl not found for {ms}")
+
+    with open(paired_path, 'r') as f:
+        lines = [json.loads(l) for l in f]
+
+    # Get all image names (sorted) to know the actual format
+    images = page_images(ms)
+    image_set = set(images)
+
+    def pred_to_image(pred_page):
+        """Convert pred_page (e.g., pg012) to actual image name (e.g., pg12 or pg012)."""
+        if not pred_page.startswith('pg'):
+            return pred_page
+        num = int(pred_page[2:])
+        # Try different formats, prefer the one that exists
+        for fmt in ['{:02d}', '{:03d}', '{:04d}']:
+            candidate = f'pg{fmt.format(num)}.jpg'
+            if candidate in image_set:
+                return candidate[:-4]  # return without .jpg
+        # Fallback: use 2-digit for < 100, 3-digit for >= 100
+        if num < 100:
+            return f'pg{num:02d}'
+        else:
+            return f'pg{num:03d}'
+
+    def to_image_format(p):
+        """Convert page spec to image format (e.g., pg12 -> pg12 or pg0012)."""
+        if p.startswith('pg'):
+            num = int(p[2:])
+            return pred_to_image(f'pg{num:03d}')  # use pred format as input
+        return p
+
+    # Group by pred_page, converting to image format
+    by_page = defaultdict(list)
+    for l in lines:
+        pred_page = l['pred_page']
+        img_page = pred_to_image(pred_page)
+        by_page[img_page].append(l)
+
+    # Filter to requested pages if specified - convert requested pages to image format
+    if pages:
+        requested = {to_image_format(p) for p in pages}
+        by_page = {p: v for p, v in by_page.items() if p in requested}
+
+    for page in by_page:
+        by_page[page].sort(key=lambda x: x.get('pred_line', 0))
+
+    # Load model
+    mp = model_path(model)
+    net, chars, ck = load_model(mp)
+    name = short_name(mp)
+    display = name + (" + LM" if lm else "")
+    others = []
+    onames = []
+
+    last_out_path = None
+    for page in sorted(by_page.keys()):
+        page_lines = by_page[page]
+        print(f"  Processing {page} with {len(page_lines)} lines...")
+
+        # Create temporary ground truth file for this page
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
+            for l in page_lines:
+                gt_text = l['gt_text'].replace(' ', '')
+                f.write(gt_text + '\n')
+            gt_path = Path(f.name)
+
+        try:
+            images = page_images(ms)
+            img_name, pdf_page = resolve_page(ms, page, images)
+
+            img_path = MANUSCRIPTS[ms]['images'] / img_name
+            if not img_path.exists():
+                print(f"    Page image not found: {img_path}")
+                continue
+
+            r = page_result(ms, img_name, pdf_page, gt_path, seg, (net, chars, display), others, lm, widen)
+            extra = "".join(f" ({o} {c:.2f} %)" for o, c in zip(onames, r["cer_o"]))
+            unp = f"; {r['unpaired_rows']} rows and {len(r['unpaired_lines'])} lines unpaired" if r["problems"] else ""
+            extra += f", GER {r['ger']:.2f} %" + "".join(f" ({o} {g_:.2f} %)" for o, g_ in zip(onames, r["ger_o"]))
+            fx = f"; the language model mended {r['lm'].get('mend', 0)} akṣaras, worsened {r['lm'].get('worse', 0)}" if "lm" in r else ""
+            print(f"[pagediff] {ms} PDF page {pdf_page} = {img_name[:-4]}: {r['cer']:.2f} % CER{extra} over {r['n_scored']} lines{unp}{fx}; "
+                  f"{sum(len(ln['hints']) for ln in r['lines'])} hints for the truth")
+
+            # Generate single-page HTML
+            meta = {"ms": ms, "seg": seg, "model": display, "model_label": model_label(mp, ck) + (" + language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else " (greedy, no language model)"),
+                    "others": onames, "other_labels": [o["label"] for o in others], "lm_study": any(o.get("kind") == "greedy" for o in others),
+                    "pdf_pages": len(page_images(ms)), "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "cut": (f"each row {widen:g} of a line pitch wider at both ends than predict cuts it (across a rule in the "
+                            f"margin; the recognisers learnt rows cut short of it, and may read a rule as a vowel sign or a daṇḍa)"
+                            if widen else "as predict cuts it: the text block's width, stopping short of a rule in the margin")}
+
+            if out is None:
+                tag = page
+                out_path = ms_dir(ms) / "pagediff" / f"{tag}_{name.replace('/', '-')}{f'_wide{widen:g}' if widen else ''}.html"
+            else:
+                out_path = Path(out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(page_html([r], meta), encoding="utf-8")
+            print(f"[pagediff] wrote {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+            if show:
+                webbrowser.open(out_path.resolve().as_uri())
+            last_out_path = out_path
+
+        finally:
+            gt_path.unlink(missing_ok=True)
+
+    return last_out_path
+
+
 def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False, lm=None, widen=0.0):
     """compare: further readings shown greyed under the model's and scored alongside, each 'greedy' (the model itself
     without the language model: the model's effect on every akṣara is then marked), a recogniser (read greedily), or
@@ -856,11 +1012,22 @@ def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False
     from .recognizer import load_model
     warnings.filterwarnings("ignore")
     ms = manuscript_of(pdf)
+
+    # Check if this manuscript has paired_lines.jsonl (DP manuscripts)
+    paired_path = Path(f"/Users/Shared/drdhaval2785/lexicon_manuscripts/manuscript_ocr/data/{ms}/paired_lines.jsonl")
+    if paired_path.exists():
+        return _run_paired_lines(ms, pages, model, seg or DEFAULT_SEG, lm, widen, out, show)
+
     images = page_images(ms)
     count = pdf_page_count(ms)
     if count is not None and count != len(images):
         print(f"  ! the PDF has {count} pages but {MANUSCRIPTS[ms]['images']} has {len(images)} page images: page numbers "
               f"count the images")
+
+    # If no pages specified, process all pages
+    if not pages:
+        pages = [img[:-4] for img in sorted(images)]
+
     chosen = [resolve_page(ms, p, images) for p in pages]
     if gt and len(gt) != len(chosen):
         raise SystemExit(f"--gt given {len(gt)} times for {len(chosen)} pages: give it once per page, or not at all")
@@ -892,39 +1059,44 @@ def run(pdf, pages, model, gt=None, seg=None, compare=None, out=None, show=False
     if others and others[0].get("kind") != "greedy" and any(o.get("kind") == "greedy" for o in others):
         others.sort(key=lambda o: o.get("kind") != "greedy")      # the greedy reading first, right under the model's
     onames = [o["name"] for o in others]
-    results = []
+
+    last_out_path = None
     for (image, n), g in zip(chosen, gts):
         r = page_result(ms, image, n, g, seg, (net, chars, display), others, lm, widen)
-        results.append(r)
         extra = "".join(f" ({o} {c:.2f} %)" for o, c in zip(onames, r["cer_o"]))
         unp = f"; {r['unpaired_rows']} rows and {len(r['unpaired_lines'])} lines unpaired" if r["problems"] else ""
         extra += f", GER {r['ger']:.2f} %" + "".join(f" ({o} {g_:.2f} %)" for o, g_ in zip(onames, r["ger_o"]))
         fx = f"; the language model mended {r['lm'].get('mend', 0)} akṣaras, worsened {r['lm'].get('worse', 0)}" if "lm" in r else ""
         print(f"[pagediff] {ms} PDF page {n} = {image[:-4]}: {r['cer']:.2f} % CER{extra} over {r['n_scored']} lines{unp}{fx}; "
               f"{sum(len(ln['hints']) for ln in r['lines'])} hints for the truth")
-    meta = {"ms": ms, "seg": seg, "model": display, "model_label": model_label(mp, ck) + (" + language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else " (greedy, no language model)"),
-            "others": onames, "other_labels": [o["label"] for o in others], "lm_study": any(o.get("kind") == "greedy" for o in others),
-            "pdf_pages": count, "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "cut": (f"each row {widen:g} of a line pitch wider at both ends than predict cuts it (across a rule in the "
-                    f"margin; the recognisers learnt rows cut short of it, and may read a rule as a vowel sign or a daṇḍa)"
-                    if widen else "as predict cuts it: the text block's width, stopping short of a rule in the margin")}
-    if out is None:
-        first = chosen[0][0][:-4]
-        tag = first if len(chosen) == 1 else f"{first}+{len(chosen) - 1}"
-        out = ms_dir(ms) / "pagediff" / f"{tag}_{name.replace('/', '-')}{f'_wide{widen:g}' if widen else ''}.html"
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(page_html(results, meta), encoding="utf-8")
-    print(f"[pagediff] wrote {out} ({out.stat().st_size / 1e6:.1f} MB)")
-    if show:
-        webbrowser.open(out.resolve().as_uri())
-    return out
+
+        # Generate single-page HTML
+        meta = {"ms": ms, "seg": seg, "model": display, "model_label": model_label(mp, ck) + (" + language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else " (greedy, no language model)"),
+                "others": onames, "other_labels": [o["label"] for o in others], "lm_study": any(o.get("kind") == "greedy" for o in others),
+                "pdf_pages": count, "when": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "cut": (f"each row {widen:g} of a line pitch wider at both ends than predict cuts it (across a rule in the "
+                        f"margin; the recognisers learnt rows cut short of it, and may read a rule as a vowel sign or a daṇḍa)"
+                        if widen else "as predict cuts it: the text block's width, stopping short of a rule in the margin")}
+
+        if out is None:
+            tag = image[:-4]
+            out_path = ms_dir(ms) / "pagediff" / f"{tag}_{name.replace('/', '-')}{f'_wide{widen:g}' if widen else ''}.html"
+        else:
+            out_path = Path(out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(page_html([r], meta), encoding="utf-8")
+        print(f"[pagediff] wrote {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+        if show:
+            webbrowser.open(out_path.resolve().as_uri())
+        last_out_path = out_path
+
+    return last_out_path
 
 
 def main():
-    ap = argparse.ArgumentParser(description="A page read by a model, set against its ground truth, as an HTML page.")
+    ap = argparse.ArgumentParser(description="A page read by a model, set against its ground truth, as an HTML page. Generates one HTML file per page.")
     ap.add_argument("pdf", help="the manuscript: LDII_9851, LDII_9851.pdf or the PDF's path")
-    ap.add_argument("pages", nargs="+", help="PDF page number (1 = first), folio_side as 66_1, or image name 009851_00066_1")
+    ap.add_argument("pages", nargs="*", help="PDF page number (1 = first), folio_side as 66_1, or image name 009851_00066_1. If omitted, all pages are processed.")
     from .predict import DEFAULT_MODEL
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="recogniser: a best.pt, its folder, a run name (pool4b) or owner/run "
                     "(LDII_19634/ft6); default predict's (pool4b)")
