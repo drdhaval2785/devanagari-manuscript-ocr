@@ -50,6 +50,42 @@ def _bilinear(img, x, y):
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
+_MAP_COORDINATES = None
+
+
+def _fine_bilinear(img, x, y):
+    """_bilinear through scipy's C bilinear interpolation when every sample tap lies inside the image.
+    Same float64 values and rounding as _bilinear (checked pixel for pixel); the pure-numpy one keeps edges
+    and machines without scipy. scipy releases the GIL, so a page's lines cut in parallel threads."""
+    global _MAP_COORDINATES
+    if _MAP_COORDINATES is None:
+        try:
+            from scipy.ndimage import map_coordinates
+        except Exception:
+            _MAP_COORDINATES = False
+        else:
+            _MAP_COORDINATES = map_coordinates
+    if not _MAP_COORDINATES:
+        return _bilinear(img, x, y)
+    h, w = img.shape[:2]
+    x0, y0 = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+    if x0.size == 0 or x0.min() < 0 or y0.min() < 0 or x0.max() + 1 >= w or y0.max() + 1 >= h:
+        return _bilinear(img, x, y)
+    xa, ya = int(x0.min()), int(y0.min())
+    roi = img[ya:int(y0.max()) + 2, xa:int(x0.max()) + 2]
+    xr, yr = x - xa, y - ya
+    if img.ndim == 3:
+        out = np.empty(x.shape + (img.shape[2],), dtype=np.uint8)
+        for c in range(img.shape[2]):
+            plane = np.ascontiguousarray(roi[..., c], dtype=np.float64)
+            vals = _MAP_COORDINATES(plane, [yr, xr], order=1, mode="constant", cval=255.0, prefilter=False)
+            out[..., c] = np.clip(np.round(vals), 0, 255).astype(np.uint8)
+        return out
+    plane = np.ascontiguousarray(roi, dtype=np.float64)
+    vals = _MAP_COORDINATES(plane, [yr, xr], order=1, mode="constant", cval=255.0, prefilter=False)
+    return np.clip(np.round(vals), 0, 255).astype(np.uint8)
+
+
 def cut_line(page, baseline, above, below):
     """page: H x W (x C) uint8 array; baseline: [(x, y), ...] in page pixels; above, below: the band in pixels."""
     pts = np.asarray(baseline, dtype=np.float64)
@@ -67,7 +103,7 @@ def cut_line(page, baseline, above, below):
     v = np.arange(above + below, dtype=np.float64) - above + 0.5
     x = p[None, :, 0] + v[:, None] * n[None, :, 0]
     y = p[None, :, 1] + v[:, None] * n[None, :, 1]
-    return _bilinear(page, x, y)
+    return _fine_bilinear(page, x, y)
 
 
 def band_of(baseline, outline):

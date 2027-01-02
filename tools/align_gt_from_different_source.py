@@ -57,7 +57,7 @@ from msocr import pagetext, tei  # noqa: E402
 from msocr.config import CORPUS, DATA, MANUSCRIPTS, SEG, TRAINING  # noqa: E402
 from msocr.pdfpack import open_pdf  # noqa: E402
 
-DEFAULT_PAGE_MARKER_REGEX = r";p(\d+)(?!\d)"
+DEFAULT_PAGE_MARKER_REGEX = r";p\{?(\d+)\}?(?!\d)"
 PAGE_FILE_RE = re.compile(r"^pg(\d+)\.txt$")
 DEFAULT_MODEL = DATA / "pool" / "models" / "pool4b" / "best.pt"
 DEFAULT_LM = DATA / "lm" / "20261128b"
@@ -390,6 +390,8 @@ def extract_pdf_pages_as_images(ms_id: str, dpi: int = 300, renderer: str = "pdf
         for i in range(1, n_pages + 1):
             Image.fromarray(get_page(i)).save(images_dir / f"pg{i:04d}.jpg",
                                               "JPEG", quality=95)
+            if i % 25 == 0 or i == n_pages:
+                log(f"[align] extracted page image {i}/{n_pages}")
         close()
         return True
     except Exception as exc:  # noqa: BLE001
@@ -1298,7 +1300,7 @@ def main(argv=None):
     ap.add_argument("--gt", help="ground truth file (.xml/.txt); auto-detected when omitted")
     ap.add_argument("--gt-format", default="auto", choices=["auto", "xml", "txt"])
     ap.add_argument("--page-marker-regex", default=DEFAULT_PAGE_MARKER_REGEX,
-                    help="TXT page marker regex (default: ;p{PAGE_NUMBER})")
+                    help="TXT page marker regex (default matches ;p{N} and ;pN)")
     ap.add_argument("--drafts-dir", help="drafts directory (default: <data-dir>/drafts)")
     ap.add_argument("--page-map",
                     help="TSV source_stem<TAB>page_number override for PRED numbering")

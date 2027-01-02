@@ -57,8 +57,10 @@ Always pass `--base`:
 
 Mechanics (from `msocr/recognizer.py:finetune`): the last `--holdout` corrected pages
 are scored, never trained on; each pass trains on all new lines plus 3 old LDII_85885
-lines per new line (replay against forgetting); lr 3e-4 halved after 3 gain-free passes;
-stops after 8 gain-free passes or `--passes`; unseen characters get new output slots;
+lines per new line (replay against forgetting); lr 3e-4 with cosine decay by default (pass
+`--lr-schedule halve` for the old plateau halving, or `fixed`; the same flags work for
+`recognizer train`, `recognizer pool` and `msocr.update`); stops after 8 gain-free passes or
+`--passes`; unseen characters get new output slots;
 `best.pt` (in `data/<MS>/models/ft<N>/`, with `train.log` and `history.csv`) is saved
 only when the held-out CER improves. Default `--seg seg` pairs corrected text with the
 `lines/pred` images whatever segmentation cut them — correct for both Kraken-cut

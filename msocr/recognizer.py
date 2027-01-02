@@ -49,6 +49,7 @@ Three ways to train
 import argparse
 import collections
 import csv
+import math
 import random
 import sys
 import time
@@ -69,7 +70,8 @@ from .params import P as _P
 HEIGHT = _P["recogniser"]["height"]
 # Where the pool trains: the CPU by default (2026-11-27: on the M2 Pro, one pool pass took 4 min 54 s on the CPU and
 # 6 min 46 s on the GPU, MPS, for this small network: the batches are too small for the GPU to pay off). MSOCR_DEVICE=mps
-# uses the GPU. The CTC loss is always computed on the CPU.
+# uses the GPU, in training and in predict too (predict batches a page's lines, forward_batch). The CTC loss is always
+# computed on the CPU.
 import os as _os
 DEVICE = torch.device(_os.environ.get("MSOCR_DEVICE") or "cpu")
 STRIDE = _P["recogniser"]["stride"]         # image columns per output column
@@ -281,6 +283,40 @@ class Recognizer(nn.Module):
         return self.out(y)
 
 
+def _mask_widths(h, widths):
+    """Zero the columns beyond each item's own width in a padded batch."""
+    W = h.shape[-1]
+    if all(v >= W for v in widths):
+        return h
+    mask = torch.zeros(len(widths), 1, 1, W, dtype=h.dtype, device=h.device)
+    for i, v in enumerate(widths):
+        mask[i, :, :, :v] = 1
+    return h * mask
+
+
+def forward_batch(net, x, widths):
+    """Read a padded batch of line images through `net`, each line getting the same result as if
+    `net` were called on it alone. Plain net(x) does not: padded columns feed the CNN's edge
+    columns (BatchNorm bias makes zero padding non-zero) and the backward LSTM reads them too.
+    Masking after every layer and packing the LSTM by each line's length removes both effects.
+    `widths` are the lines' unpadded pixel widths. -> (logits [N, W, C], valid output widths)."""
+    from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+    w = [int(v) for v in widths]
+    h = _mask_widths(x, w)
+    for layer in net.cnn:
+        h = layer(h)
+        if isinstance(layer, nn.MaxPool2d):
+            kw = layer.kernel_size[1]
+            w = [max(1, v // kw) for v in w]
+        h = _mask_widths(h, w)
+    b, c, hh, W = h.shape
+    y = h.permute(0, 3, 1, 2).reshape(b, W, c * hh)
+    packed = pack_padded_sequence(y, w, batch_first=True, enforce_sorted=False)
+    out, _ = net.rnn(packed)
+    out, _ = pad_packed_sequence(out, batch_first=True, total_length=W)
+    return net.out(out), w
+
+
 def decode(logits, chars):
     out, prev = [], 0
     for v in logits.argmax(-1).tolist():
@@ -325,9 +361,46 @@ class _Tee:
         pass
 
 
+LR_SCHEDULES = ("cosine", "halve", "fixed")
+
+
+def _resolve_lr_schedule(lr_schedule=None, fixed_lr=None, lr_halve=None):
+    """Return the learning-rate schedule to use: cosine (default), halve, or fixed.
+
+    The old `fixed_lr` and `lr_halve` switches are kept for callers that still use them.
+    """
+    if fixed_lr:
+        return "fixed"
+    if lr_halve is not None:
+        return "halve" if lr_halve else "fixed"
+    schedule = (lr_schedule or "cosine").lower()
+    if schedule == "constant":
+        schedule = "fixed"
+    if schedule not in LR_SCHEDULES:
+        raise ValueError(f"unknown learning-rate schedule {lr_schedule!r}; choose from {', '.join(LR_SCHEDULES)}")
+    return schedule
+
+
+def _set_lr(opt, lr):
+    for group in opt.param_groups:
+        group["lr"] = lr
+
+
+def _cosine_lr(base_lr, ep, total_passes):
+    """Cosine decay from base_lr on pass 1 towards 0 over total_passes."""
+    total = max(1, int(total_passes))
+    progress = min(1.0, max(0.0, (ep - 1) / total))
+    return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def _halve_lr(opt):
+    for group in opt.param_groups:
+        group["lr"] *= 0.5
+
+
 def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, batch_lines=8,
           threads=6, limit=None, seed=0, augment_on=True, min_gain=0.1, seg="seg", base=None,
-          lr_halve=True, lr_every=3, fixed_lr=False, pieces_max_passes=25):
+          lr_halve=None, lr_every=3, fixed_lr=False, pieces_max_passes=25, lr_schedule=None):
     d = ms_dir(ms_id)
     run_dir = d / "models" / run
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -357,6 +430,7 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
         unseen = sorted(set("".join(s[1] for s in val_lines)) - known)
         net = Recognizer(len(chars) + 1)
         stage = "pieces"
+    schedule = _resolve_lr_schedule(lr_schedule, fixed_lr, lr_halve)
     opt = torch.optim.AdamW(net.parameters(), lrate, weight_decay=1e-4)
     ctc = nn.CTCLoss(zero_infinity=True)
     n_chars = sum(len(s[1]) for s in train_lines)
@@ -373,7 +447,13 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
         print("  training whole lines directly (base already trained)")
     print(f"  stops when CER has not improved by at least {min_gain} for {lag} passes in stage 2, or after {max_passes} passes")
     print(f"  augmentation     : {'on (each pass sees slightly altered copies of the line images)' if augment_on else 'off'}")
-    print(f"  learning rate {lrate}" + (f", halved after {lr_every} passes without improvement" if lr_halve else " (kept fixed)") + "\n")
+    if schedule == "cosine":
+        lr_note = f", cosine decay to 0 over {max_passes} passes"
+    elif schedule == "halve":
+        lr_note = f", halved after {lr_every} passes without improvement"
+    else:
+        lr_note = " (kept fixed)"
+    print(f"  learning rate {lrate}{lr_note}\n")
     print("  pass | stage  | loss/char | val CER % | change  | best CER % (pass) | min  | verdict")
     print("  -----+--------+-----------+-----------+---------+-------------------+------+---------------------------")
 
@@ -390,6 +470,8 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
                         "minutes": 0.0, "total_minutes": 0.0, "lr": lrate, "verdict": "base model before training"})
     for ep in range(1, max_passes + 1):
         t_ep = time.time()
+        if schedule == "cosine":
+            _set_lr(opt, _cosine_lr(lrate, ep, max_passes))
         samples = make_pieces(train_lines, rng) if stage == "pieces" else train_lines
         plan = batches(samples, batch_pieces if stage == "pieces" else batch_lines, rng)
         net.train()
@@ -433,9 +515,8 @@ def train(ms_id, run="run1", max_passes=80, lag=8, lrate=1e-3, batch_pieces=16, 
             verdict = f"no real gain for {flat} pass(es)" + (" (new best, but by under %.1f)" % min_gain if improved else "")
         else:
             verdict = f"flat: no real gain for {flat} passes (stops at {lag})"
-        if lr_halve and not fixed_lr and flat and flat % lr_every == 0:
-            for g in opt.param_groups:
-                g["lr"] *= 0.5
+        if schedule == "halve" and flat and flat % lr_every == 0:
+            _halve_lr(opt)
             note += f"  -> learning rate halved to {opt.param_groups[0]['lr']:.1e}"
         stop = stage == "lines" and flat >= lag
         if stop:
@@ -706,15 +787,18 @@ def _extend_alphabet(net, chars, texts):
     return chars, added
 
 
-def finetune(ms_id, base, run="ft1", passes=30, lrate=3e-4, holdout=1, mix=3, base_ms="LDII_85885", threads=6, seed=0, seg="seg"):
+def finetune(ms_id, base, run="ft1", passes=30, lrate=3e-4, holdout=1, mix=3, base_ms="LDII_85885", threads=6, seed=0, seg="seg",
+             lr_schedule=None, lr_every=3):
     """Adapt a trained model to a new hand from a few corrected pages.
 
     - starts from the weights of `base`; no warm-up on pieces is needed
     - the last `holdout` corrected page(s) are NOT trained on: they give the honest before/after score
     - every pass also includes `mix` old lines per new line, so the model keeps what it knew
-    - the learning rate is halved after every 3 passes without gain, and training stops after 8
+    - the learning rate follows `lr_schedule` (cosine by default, or halve/fixed), and training stops
+      after 8 passes without gain
     - characters the base model has never seen get new output slots
     """
+    schedule = _resolve_lr_schedule(lr_schedule)
     d = ms_dir(ms_id)
     run_dir = d / "models" / run
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -749,15 +833,23 @@ def finetune(ms_id, base, run="ft1", passes=30, lrate=3e-4, holdout=1, mix=3, ba
     cer_new, pairs = evaluate(net, new_test, chars)
     ger_new = ger(pairs)
     cer_old, _ = evaluate(net, old_val, chars)
-    print(f"  learning rate {lrate}, halved after 3 passes without gain; stops after 8 passes without gain or {passes} passes\n")
+    if schedule == "cosine":
+        lr_note = f"cosine decay to 0 over {passes} passes"
+    elif schedule == "halve":
+        lr_note = f"halved after {lr_every} passes without gain"
+    else:
+        lr_note = "kept fixed"
+    print(f"  learning rate {lrate}, {lr_note}; stops after 8 passes without gain or {passes} passes\n")
     print(f"  pass | loss/char | CER % on new hand | change  | CER % on old hand | verdict")
     print(f"  -----+-----------+-------------------+---------+-------------------+----------------")
     print(f"     0 |     -     | {cer_new:17.2f} |    -    | {cer_old:17.2f} | before fine-tuning")
     for pred, truth, _ in pairs[:2]:
         print(f"         truth: {truth[:64]}\n         model: {pred[:64]}")
-    history = [{"pass": 0, "loss_per_char": "", "cer_new": round(cer_new, 3), "ger_new": round(ger_new, 3), "cer_old": round(cer_old, 3)}]
+    history = [{"pass": 0, "loss_per_char": "", "cer_new": round(cer_new, 3), "ger_new": round(ger_new, 3), "cer_old": round(cer_old, 3), "lr": lrate}]
     best, best_ep, start, start_ger, best_ger = cer_new, 0, cer_new, ger_new, ger_new
     for ep in range(1, passes + 1):
+        if schedule == "cosine":
+            _set_lr(opt, _cosine_lr(lrate, ep, passes))
         samples = new_train + rng.sample(old_train, min(len(old_train), mix * len(new_train)))
         net.train()
         tot_loss = tot_chars = 0
@@ -781,16 +873,15 @@ def finetune(ms_id, base, run="ft1", passes=30, lrate=3e-4, holdout=1, mix=3, ba
             best, best_ep, best_ger = cer_new, ep, ger_new
             torch.save({"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": cer_new, "val_ger": ger_new, "lines": seg}, run_dir / "best.pt")
         verdict = "new best" if best_ep == ep else f"no gain for {ep - best_ep} pass(es)"
-        if best_ep != ep and (ep - best_ep) % 3 == 0:
-            for g in opt.param_groups:
-                g["lr"] *= 0.5
+        if schedule == "halve" and best_ep != ep and (ep - best_ep) % lr_every == 0:
+            _halve_lr(opt)
             verdict += f", learning rate halved to {opt.param_groups[0]['lr']:.1e}"
         print(f"  {ep:4d} | {tot_loss / tot_chars:9.3f} | {cer_new:17.2f} | {cer_new - prev:+7.2f} | {cer_old:17.2f} | {verdict}")
         if ep % 5 == 0 or ep == passes:
             for pred, truth, _ in pairs[:2]:
                 print(f"         truth: {truth[:64]}\n         model: {pred[:64]}")
             print(f"         commonest mistakes: {confusions(pairs)}")
-        history.append({"pass": ep, "loss_per_char": round(tot_loss / tot_chars, 4), "cer_new": round(cer_new, 3), "ger_new": round(ger_new, 3), "cer_old": round(cer_old, 3)})
+        history.append({"pass": ep, "loss_per_char": round(tot_loss / tot_chars, 4), "cer_new": round(cer_new, 3), "ger_new": round(ger_new, 3), "cer_old": round(cer_old, 3), "lr": opt.param_groups[0]["lr"]})
         with open(run_dir / "history.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(history[0].keys()))
             w.writeheader()
@@ -887,7 +978,8 @@ def pool_sources(ms_ids=None, holdout=1, exclude=(), contributions=True, seg="se
 
 
 def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1, ms_ids=None, exclude=(), threads=6, seed=0, lag=8, batch=8,
-         contributions=True, seg="seg", scratch=False, exact_quota=False, fixed_lr=False, pieces_max_passes=25, lr_every=3):
+         contributions=True, seg="seg", scratch=False, exact_quota=False, fixed_lr=False, pieces_max_passes=25, lr_every=3,
+         lr_schedule=None, lr_halve=None):
     """Train on every manuscript that has training text, all at once: continue `base`, or start
     from `scratch` (random weights).
 
@@ -916,6 +1008,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
     torch.set_num_threads(threads)
     rng = random.Random(seed)
     lrate = (1e-3 if scratch else 3e-4) if lrate is None else lrate
+    schedule = _resolve_lr_schedule(lr_schedule, fixed_lr, lr_halve)
     base = Path(base or ms_dir("LDII_85885") / "models" / "run3" / "best.pt")
 
     print(f"\n[pool] run '{run}', starting from {'blank weights' if scratch else base}   ({time.strftime('%Y-%m-%d %H:%M')})")
@@ -980,10 +1073,13 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         print(f"  warm-up          : pieces (stage 1) until mean CER < {PIECES_UNTIL_CER:.0f}% or {pieces_max_passes} passes, then whole lines")
     else:
         print(f"  new characters   : {' '.join(added) if added else 'none'}")
-    if fixed_lr:
-        print(f"  learning rate {lrate} fixed; stops after {lag} passes without gain or {passes} whole-line passes\n")
+    if schedule == "cosine":
+        lr_note = f"cosine decay to 0 over {passes} whole-line passes"
+    elif schedule == "halve":
+        lr_note = f"halved after {lr_every} passes without gain"
     else:
-        print(f"  learning rate {lrate}, halved after {lr_every} passes without gain; stops after {lag} passes without gain or {passes} whole-line passes\n")
+        lr_note = "fixed"
+    print(f"  learning rate {lrate}, {lr_note}; stops after {lag} passes without gain or {passes} whole-line passes\n")
     print(f"  CER % per manuscript on pages never trained on; mean over the manuscripts trained on picks the best model, "
           f"own = the mean over the developer's own (a pass more than {OWN_GUARD} worse there than before cannot be best)")
     print(f"  pass | stage  | loss/char | mean  | own   | " + " | ".join(f"{n:>6}" for n in short) + " | min  | verdict")
@@ -1011,7 +1107,7 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         return {"pass": ep, "stage": stage, "loss_per_char": "" if loss == "" else round(float(loss), 4),
                 "mean_cer": round(mean, 3), "own_cer": round(own, 3), **{f[0]: round(c, 3) for f, c in zip(sources, cers)},
                 "mean_ger": round(mean_ger(), 3), **{f"{f[0]} GER": round(g, 3) for f, g in zip(sources, gers)},
-                "minutes": round(minutes, 2)}
+                "lr": opt.param_groups[0]["lr"], "minutes": round(minutes, 2)}
 
     def write_history():
         with open(run_dir / "history.csv", "w", newline="", encoding="utf-8") as f:
@@ -1056,6 +1152,8 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
 
     for ep in range(1, passes + 1):
         t_ep = time.time()
+        if schedule == "cosine":
+            _set_lr(opt, _cosine_lr(lrate, ep, passes))
         loss = _train_batches(net, draw_lines(), c2i, opt, batch, rng)
         mean, own, cers = score()
         state = {"state": net.state_dict(), "chars": chars, "height": HEIGHT, "pass": ep, "val_cer": mean, "val_ger": mean_ger(), "own_cer": own, "lines": seg,
@@ -1067,9 +1165,8 @@ def pool(run="pool1", base=None, passes=40, lrate=None, per_pass=3000, holdout=1
         else:
             flat += 1
             verdict = (f"held back: own manuscripts {own:.2f} against {own0:.2f} before" if best is not None and mean < best else f"no gain for {flat} pass(es)")
-            if not fixed_lr and flat % lr_every == 0:
-                for g in opt.param_groups:
-                    g["lr"] *= 0.5
+            if schedule == "halve" and flat % lr_every == 0:
+                _halve_lr(opt)
                 verdict += f", learning rate now {opt.param_groups[0]['lr']:.1e}"
         torch.save(state, run_dir / "last.pt")
         line(ep, "lines", f"{loss:.3f}", mean, own, cers, (time.time() - t_ep) / 60, verdict)
@@ -1139,8 +1236,10 @@ if __name__ == "__main__":
     ap.add_argument("--max-passes", type=int, default=80)
     ap.add_argument("--lag", type=int, default=8)
     ap.add_argument("--lrate", type=float, help="learning rate to start at (default: train 0.001, pool 0.0003)")
-    ap.add_argument("--lr-every", type=int, default=3, help="pool: halve the LR after this many passes without gain")
-    ap.add_argument("--fixed-lr", action="store_true", help="pool: keep the learning rate fixed instead of halving it after 3 passes without gain")
+    ap.add_argument("--lr-schedule", choices=LR_SCHEDULES, default="cosine",
+                    help="learning-rate schedule: cosine decay (default), halve after --lr-every gain-free passes, or fixed")
+    ap.add_argument("--lr-every", type=int, default=3, help="halve schedule: halve the LR after this many passes without gain")
+    ap.add_argument("--fixed-lr", action="store_true", help="alias for --lr-schedule fixed")
     ap.add_argument("--pieces-max-passes", type=int, default=25, help="pool/train: max passes for pieces warm-up stage 1 (default: 25, set to 1 for immediate whole lines)")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--batch", type=int, default=8, help="pool: lines per training step")
@@ -1153,7 +1252,8 @@ if __name__ == "__main__":
     if a.command == "pool":
         pool(a.run, a.base, a.passes, lrate=a.lrate, per_pass=a.per_pass, holdout=a.holdout, ms_ids=a.ms_id or None, exclude=a.exclude,
              threads=a.threads, seed=a.seed, lag=a.lag, batch=a.batch, contributions=not a.no_contributions, seg=a.seg, scratch=a.scratch,
-             exact_quota=a.exact_quota, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes, lr_every=a.lr_every)
+             exact_quota=a.exact_quota, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes, lr_every=a.lr_every,
+             lr_schedule=a.lr_schedule)
         raise SystemExit
     if a.command == "pretrain":
         pretrain(run=a.run, max_passes=a.max_passes, lrate=a.lrate or 1e-3, threads=a.threads, seed=a.seed, base=a.pretrain_base)
@@ -1161,9 +1261,9 @@ if __name__ == "__main__":
     if len(a.ms_id) != 1:
         ap.error(f"{a.command} takes exactly one manuscript")
     if a.command == "train":
-        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seed=a.seed, seg=a.seg, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes)
+        train(a.ms_id[0], a.run, a.max_passes, a.lag, a.lrate or 1e-3, threads=a.threads, limit=a.limit, augment_on=not a.no_augment, seed=a.seed, seg=a.seg, fixed_lr=a.fixed_lr, pieces_max_passes=a.pieces_max_passes, lr_schedule=a.lr_schedule, lr_every=a.lr_every)
     elif a.command == "finetune":
-        finetune(a.ms_id[0], a.base, a.run, a.passes, holdout=a.holdout, threads=a.threads, seed=a.seed, seg=a.seg)
+        finetune(a.ms_id[0], a.base, a.run, a.passes, holdout=a.holdout, threads=a.threads, seed=a.seed, seg=a.seg, lr_schedule=a.lr_schedule, lr_every=a.lr_every)
     elif a.command == "recut":
         recut_corrected(a.ms_id[0], a.seg if a.seg != "seg" else "seg_torch")
     else:

@@ -201,6 +201,39 @@ recogniser's own time. The port is held to the reference exactly (the same text 
 probabilities); on the browser runtime's own logits, which differ from Python's in the fifth decimal, a beam search
 may tip a line in twelve between two readings of nearly equal score, and the tests allow that.
 
+### Predict speed (2027-01-02)
+
+`predict` now reads a page **4–5× faster** than the original, matching the segmenter's speed (~70–100 ms/page), with
+identical text and confidence:
+
+- **Row finding is cached** per page in `data/.cache/rows/`, keyed by the segmentation JSON, page image
+  and settings; a row find takes ~0.13 s per page and a cache hit takes ~0.0005 s. `MSOCR_ROW_CACHE=0`
+  forces the finder every time.
+- **Line crops are cut in parallel threads with a fast C-level bilinear sampler** (SciPy's
+  `map_coordinates`, `MSOCR_CROP_CACHE=0` disables; `MSOCR_IO_THREADS` sets the pool, default 8). The original
+  pure-NumPy cutter took ~80 ms/page on 6 lines; this takes ~10–15 ms.
+- **Crop images are cached** in `data/.cache/crops/` (grey arrays the recogniser reads) keyed by the rows and cutter
+  settings. A warm cache skips JPEG decode, cutting and PNG encoding entirely, leaving only the batched forward
+  pass (~45 ms/page). `MSOCR_CROP_CACHE=0` disables.
+- **PNG compression uses level 1** (still lossless, ~2× faster than the default level 6); override with
+  `MSOCR_PNG_COMPRESS=0..9`. The saved line images in `lines/pred/` are unchanged for the review HTML.
+- **A page's lines are read in one batched forward pass** (`recognizer.forward_batch`), masked and length-packed so
+  each line's reading is its own (text identical; confidence within 1e-5).
+- **`MSOCR_DEVICE=mps` now applies to `predict` too** (the model moves to the Mac's GPU; batched inputs follow it).
+  On the M2 Pro with 6-line pages MPS was slower than the CPU because the per-page model/input transfers outweigh
+  this small network; the CPU remains the default.
+
+Measured on DP_501 (12 pages, 55 lines on 9 text pages, pool4b greedy):
+
+| Stage                    | Time/page | Notes                                         |
+|--------------------------|-----------|-----------------------------------------------|
+| Cold (no caches)         | 0.18 s    | 2× faster than original 0.36 s                |
+| Row cache only           | 0.05 s    | row finder hit                                |
+| Warm crop cache          | 0.04 s    | cuts + PNG skipped, only forward pass remains |
+| With language model, warm| 0.08 s    | LM adds ~40 ms                                |
+
+Drafts and `to_correct` text are byte-identical to the old path.
+
 ## Reading a new manuscript and adapting the model to its hand
 
 | Step | Command | What it does |
@@ -348,6 +381,13 @@ the model has become. Name manuscripts after `pool` to use only those. A pass of
 about 3 minutes; the run stops after 8 passes without gain or `--passes` (40). A corrected page
 whose line count does not match its line images is skipped and reported, as in `finetune`.
 
+**Learning-rate schedule.** `recognizer train`, `finetune` and `pool` (and `msocr.update`) decay
+the learning rate by cosine by default, from `--lrate` towards 0 over the planned passes
+(`--passes` / `--max-passes`; for `pool --scratch` over the whole-line passes after the pieces
+warm-up). To use the older plateau halving instead, pass `--lr-schedule halve` (with
+`--lr-every` passes without gain, 3 by default); `--lr-schedule fixed` keeps the rate constant
+(`--fixed-lr` is an alias). `history.csv` records the learning rate of each pass.
+
 **Training de novo on every hand** (2026-12-03). `pool --scratch` starts from random weights
 instead of `--base`, learns the alphabet from every training and scored line, and runs the
 pieces warm-up of `train` (short pieces until the mean validation CER is under 30 %, then whole
@@ -416,7 +456,8 @@ where a model goes wrong on a hand, and where the truth itself may need a second
 | `--out`, `--open` | Where to write (default `data/<ms>/pagediff/<page>_<model>.html`); open it in the browser when written |
 
 How it is measured: the page is cut into rows as `predict` cuts it (block by block on a tripāṭha or pañcapāṭha page)
-and each row is read on its own, as `predict` and Manuscribe read; a training log reads the same lines in batches, so
+and each row is read on its own, as Manuscribe reads (`predict` batches a page's rows with the same readings);
+a training log reads the same lines in batches, so
 its score for a page can differ by a little (2026-11-25, pool1: LDII_9851's held-out page 6.59 % in batches against
 6.80 % line by line, LDII_1806's 5.76 % both ways). Rows pair with the truth's lines block by block, in order when a
 block has as many rows as lines (as training pairs them); otherwise by the closest readings, and the rows and lines
@@ -678,7 +719,8 @@ either the editor changed the text itself, or `--done` should be further on. Kee
 manuscript line on corrected pages; a page whose line count no longer matches its line images is
 reported and not trained on. `--marks` additionally writes `resp="#ocr"` on the `<pb>` of every
 machine-read page, for an editor that keeps unknown attributes; deleting the mark then also
-counts a page as checked.
+counts a page as checked. `--lr-schedule` and `--lr-every` choose the fine-tuning learning-rate
+schedule (cosine by default; `halve` or `fixed` as above).
 
 ## Where things are
 

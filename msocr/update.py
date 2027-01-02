@@ -221,14 +221,15 @@ def rewrite(ms_id, xml, head, chunks, corrected, marks=False):
     print(f"  previous version: {backups}")
 
 
-def update(ms_id, run, holdout=2, base=DEFAULT_MODEL, train=True, model=None, dry_run=False, done=None, marks=False):
+def update(ms_id, run, holdout=2, base=DEFAULT_MODEL, train=True, model=None, dry_run=False, done=None, marks=False,
+           lr_schedule=None, lr_every=3):
     d = ms_dir(ms_id)
     xml = d / f"{ms_id}.xml"
     head, chunks, corrected = import_corrected(ms_id, xml, done, dry_run)
     if dry_run:
         return
     if train:
-        hist = finetune(ms_id, base, run, holdout=holdout)
+        hist = finetune(ms_id, base, run, holdout=holdout, lr_schedule=lr_schedule, lr_every=lr_every)
         best = d / "models" / run / "best.pt"
         model = best if hist and best.exists() else base
         if model == base:
@@ -252,6 +253,10 @@ if __name__ == "__main__":
     ap.add_argument("--model", help="model to read the uncorrected pages with (with --no-train)")
     ap.add_argument("--dry-run", action="store_true", help="only report which pages count as corrected")
     ap.add_argument("--marks", action="store_true", help='write resp="#ocr" on the <pb> of machine-read pages')
+    ap.add_argument("--lr-schedule", choices=["cosine", "halve", "fixed"], default="cosine",
+                    help="Learning-rate schedule for fine-tuning: cosine decay (default), halve on plateau, or fixed")
+    ap.add_argument("--lr-every", type=int, default=3,
+                    help="Halve schedule: halve the learning rate after this many passes without gain (default: 3)")
     a = ap.parse_args()
     update(a.ms_id, a.run, a.holdout, Path(a.base), train=not a.no_train, model=a.model, dry_run=a.dry_run,
-           done=a.done, marks=a.marks)
+           done=a.done, marks=a.marks, lr_schedule=a.lr_schedule, lr_every=a.lr_every)

@@ -1036,7 +1036,8 @@ def run_pool_training(
     lrate: float = None,
     lag: int = 8,
     lr_every: int = 3,
-    exact_quota: bool = False
+    exact_quota: bool = False,
+    lr_schedule: str = "cosine",
 ):
     """Run pooled training to create new model."""
     # Resolve base model path
@@ -1053,7 +1054,9 @@ def run_pool_training(
     print(f"    Base model: {base_model_path}")
     print(f"    Manuscripts: {', '.join(all_ms_ids)}")
     print(f"    Passes: {passes}, Per pass: {per_pass}, Holdout: {holdout}")
-    print(f"    LR: {lrate if lrate is not None else 'default (3e-4)'}; lag: {lag} passes without gain; LR halved after {lr_every} flat passes; exact quota: {exact_quota}")
+    print(f"    LR: {lrate if lrate is not None else 'default (3e-4 or 1e-3 for scratch)'}; schedule: {lr_schedule}"
+          + (f" (halve after {lr_every} flat passes)" if lr_schedule == "halve" else "")
+          + f"; lag: {lag} passes without gain; exact quota: {exact_quota}")
     
     # Call msocr.recognizer.pool
     pool(
@@ -1068,6 +1071,7 @@ def run_pool_training(
         lag=lag,
         lr_every=lr_every,
         exact_quota=exact_quota,
+        lr_schedule=lr_schedule,
     )
     
     print(f"  Training complete. Model saved as {new_model_name}")
@@ -1375,8 +1379,10 @@ Examples:
                     help="Learning rate to start at (default: 3e-4 for pool)")
     ap.add_argument("--lag", type=int, default=8,
                     help="Stop after this many passes without gain (default: 8)")
+    ap.add_argument("--lr-schedule", choices=["cosine", "halve", "fixed"], default="cosine",
+                    help="Learning-rate schedule: cosine decay (default), halve on plateau, or fixed")
     ap.add_argument("--lr-every", type=int, default=3,
-                    help="Halve the learning rate after this many passes without gain (default: 3)")
+                    help="Halve schedule: halve the learning rate after this many passes without gain (default: 3)")
     ap.add_argument("--exact-quota", action="store_true",
                     help="Use all available lines per manuscript per pass (instead of the per-pass quota)")
     ap.add_argument("--holdout", type=int, default=1,
@@ -1409,36 +1415,38 @@ Examples:
         print(f"Manuscripts: {args.paired_lines_manuscripts}")
         
         # Parse manuscripts list
-        manuscripts = args.paired_lines_manuscripts.split(",") if args.paired_lines_manuscripts else []
+        manuscripts = [m.strip() for m in args.paired_lines_manuscripts.split(",") if m.strip()] if args.paired_lines_manuscripts else ["RTJ_5291"]
         
         # Set up paths
-        data_dir = Path(args.paired_lines_dir).resolve()
-        print(f"Data directory: {data_dir}")
+        data_root = Path(args.paired_lines_dir).resolve()
+        print(f"Data directory: {data_root}")
         
         # Parse language model
         language_model = parse_language_model(args.base_language_model)
         
-        # Register RTJ_5291 in config if not already
-        ms_id = manuscripts[0] if manuscripts else "RTJ_5291"
-        if ms_id not in MANUSCRIPTS:
-            register_manuscript_in_config(ms_id, "devanagari")
-        else:
-            print(f"  {ms_id} already registered in config.py")
-        
-        # Add to in-memory MANUSCRIPTS
-        if ms_id not in MANUSCRIPTS:
-            MANUSCRIPTS[ms_id] = {
-                "images": DATA / ms_id,
-                "image_name": "_image_name_pg",
-                "text": "devanagari",
-                "commentary": "devanagari",
-                "tei": Path("/Users/Shared/drdhaval2785/training_data/midf") / f"{ms_id}.xml",
-            }
-            print(f"  Added {ms_id} to in-memory MANUSCRIPTS registry")
-        
         # Create training lines from paired-lines data
         print(f"\n[1/5] Creating training lines from paired-lines data...")
-        create_training_lines_from_paired_lines(ms_id, data_dir, args.segmenter)
+        for ms_id in manuscripts:
+            data_dir = data_root / ms_id if (data_root / ms_id).is_dir() else data_root
+            
+            # Register RTJ_5291 in config if not already
+            if ms_id not in MANUSCRIPTS:
+                register_manuscript_in_config(ms_id, "devanagari")
+            else:
+                print(f"  {ms_id} already registered in config.py")
+            
+            # Add to in-memory MANUSCRIPTS
+            if ms_id not in MANUSCRIPTS:
+                MANUSCRIPTS[ms_id] = {
+                    "images": DATA / ms_id,
+                    "image_name": "_image_name_pg",
+                    "text": "devanagari",
+                    "commentary": "devanagari",
+                    "tei": Path("/Users/Shared/drdhaval2785/training_data/midf") / f"{ms_id}.xml",
+                }
+                print(f"  Added {ms_id} to in-memory MANUSCRIPTS registry")
+            
+            create_training_lines_from_paired_lines(ms_id, data_dir, args.segmenter)
         
         # Update scripts_models.tsv with the new model
         # First, get existing base model manuscripts
@@ -1475,6 +1483,7 @@ Examples:
             lag=args.lag,
             lr_every=args.lr_every,
             exact_quota=args.exact_quota,
+            lr_schedule=args.lr_schedule,
         )
         
     else:
@@ -1602,6 +1611,7 @@ Examples:
             lag=args.lag,
             lr_every=args.lr_every,
             exact_quota=args.exact_quota,
+            lr_schedule=args.lr_schedule,
         )
         
         # Update TSV registry

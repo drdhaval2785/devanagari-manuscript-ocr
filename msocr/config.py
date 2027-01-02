@@ -281,3 +281,45 @@ MANUSCRIPTS["DP_503"] = {
     "text": "sharada",
     "commentary": "sharada",
 }
+MANUSCRIPTS["DP_504"] = {
+    "images": DATA / "DP_504",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_505"] = {
+    "images": DATA / "DP_505",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_506"] = {
+    "images": DATA / "DP_506",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_507"] = {
+    "images": DATA / "DP_507",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_508"] = {
+    "images": DATA / "DP_508",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_509"] = {
+    "images": DATA / "DP_509",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}
+MANUSCRIPTS["DP_510"] = {
+    "images": DATA / "DP_510",
+    "image_name": _image_name_pg,
+    "text": "sharada",
+    "commentary": "sharada",
+}

@@ -21,11 +21,20 @@ line images, which must stay as they were cut.
 
 Confidence = how sure the model was, averaged over the characters of a line (0-100).
 Low-confidence lines are tinted in the review page; check those first.
+
+Speed: row finding is cached per page in data/.cache/rows (MSOCR_ROW_CACHE=0 forces the finder);
+line crops are cut in parallel threads with a fast C bilinear sampler (SciPy, MSOCR_CROP_CACHE=0
+disables; MSOCR_IO_THREADS sets the pool); crops are cached in data/.cache/crops as grey arrays
+(MSOCR_CROP_CACHE=0 disables); a warm cache skips JPEG decode, cutting and PNG encoding.
+PNG compression uses level 1 (MSOCR_PNG_COMPRESS); a page's lines are read in one batched
+forward pass (read_lines/forward_batch); MSOCR_DEVICE=mps moves the model to the Mac's GPU.
 """
 import argparse
+import hashlib
 import html
 import json
 import os
+import pickle
 import statistics
 import tempfile
 import warnings
@@ -39,17 +48,161 @@ from . import pagetext
 from .align import _merge, _page_xml, fill_edge_rows, find_rows, uneven
 from .blocks import blocks_for_page, layout_of
 from .config import DATA, MANUSCRIPTS, SEG, ms_dir, not_text
-from .recognizer import load_model, to_tensor
+from .recognizer import DEVICE, forward_batch, load_model, to_tensor
 from .segment import cut_from, ensure_segmented, page_seg, pin, reading_from
 
 DEFAULT_MODEL = DATA / "pool" / "models" / "pool4b" / "best.pt"    # pooled over 37 hands, the packs' recogniser since 0.13.4 (pool2 over ten before it; run3 read LDII_85885 alone)
 
+ROW_CACHE = os.environ.get("MSOCR_ROW_CACHE", "1").lower() not in ("0", "off", "false", "no")
+ROW_CACHE_DIR = DATA / ".cache" / "rows"
+ROW_CACHE_VERSION = 1
 
-def read_line(net, chars, crop, lm=None):
-    """-> (text, confidence in %): greedy, or with the language model (msocr/lm.py) when one is given"""
-    x = to_tensor(crop)[None, None]
-    with torch.no_grad():
-        logits = net(x)[0]
+CROP_CACHE = os.environ.get("MSOCR_CROP_CACHE", "1").lower() not in ("0", "off", "false", "no")
+CROP_CACHE_DIR = DATA / ".cache" / "crops"
+CROP_CACHE_VERSION = 1
+PNG_COMPRESS_LEVEL = int(os.environ.get("MSOCR_PNG_COMPRESS", "1"))   # PNG is lossless; 1 is much faster than 6
+IO_THREADS = max(1, int(os.environ.get("MSOCR_IO_THREADS", min(8, os.cpu_count() or 1))))
+_IO_POOL = None
+
+
+def _io_pool():
+    global _IO_POOL
+    if _IO_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _IO_POOL = ThreadPoolExecutor(max_workers=IO_THREADS, thread_name_prefix="msocr-io")
+    return _IO_POOL
+
+
+def _row_cache_signature(ms_id, image):
+    """What a cached row finder result depends on: the segmentation file, the page image and the
+    settings find_rows sees. None when the segmentation is missing (page_rows will report it)."""
+    stem = image.rsplit(".", 1)[0]
+    seg_file = ms_dir(ms_id) / SEG / f"{stem}.json"
+    img_file = MANUSCRIPTS[ms_id]["images"] / image
+    try:
+        ss, si = seg_file.stat(), img_file.stat()
+    except OSError:
+        return None
+    return (ROW_CACHE_VERSION, SEG, ss.st_mtime_ns, ss.st_size, str(img_file), si.st_mtime_ns, si.st_size,
+            bool(MANUSCRIPTS[ms_id].get("keep_edge_rows", False)))
+
+
+def _row_cache_path(ms_id, image):
+    return ROW_CACHE_DIR / f"{ms_id}__{Path(image).stem}.pkl"
+
+
+def _page_rows_cached(ms_id, image, sig):
+    if not ROW_CACHE or sig is None:
+        return None
+    f = _row_cache_path(ms_id, image)
+    if not f.exists():
+        return None
+    try:
+        with open(f, "rb") as fp:
+            got = pickle.load(fp)
+        if got.get("sig") == sig:
+            return got["result"]
+    except Exception:
+        pass
+    return None
+
+
+def _save_page_rows(ms_id, image, sig, result):
+    if not ROW_CACHE or sig is None:
+        return
+    try:
+        ROW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        f = _row_cache_path(ms_id, image)
+        tmp = f.with_name(f.name + f".{os.getpid()}.tmp")
+        with open(tmp, "wb") as fp:
+            pickle.dump({"sig": sig, "result": result}, fp, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, f)
+    except Exception:
+        pass
+
+
+def _crop_cache_signature(ms_id, image, box, merged):
+    """What cut crops depend on: the row finder's cached signature, the rows themselves (in their block), the
+    layout and the cutter's smoothing. None when the segmentation or image is missing."""
+    base = _row_cache_signature(ms_id, image)
+    if base is None:
+        return None
+    try:
+        from .linecut import SMOOTH
+        h = hashlib.blake2b(digest_size=16)
+        h.update(pickle.dumps(merged, protocol=pickle.HIGHEST_PROTOCOL))
+        return (CROP_CACHE_VERSION, base, box, layout_of(ms_id), float(SMOOTH), h.digest())
+    except Exception:
+        return None
+
+
+def _crop_cache_path(ms_id, image, box):
+    return CROP_CACHE_DIR / f"{ms_id}__{Path(image).stem}__{box}.pkl"
+
+
+def _load_crop_cache(ms_id, image, box, sig):
+    if not CROP_CACHE or sig is None:
+        return None
+    f = _crop_cache_path(ms_id, image, box)
+    if not f.exists():
+        return None
+    try:
+        with open(f, "rb") as fp:
+            got = pickle.load(fp)
+        if got.get("sig") == sig:
+            return got
+    except Exception:
+        pass
+    return None
+
+
+def _save_crop_cache(ms_id, image, box, sig, names, grays, written):
+    if not CROP_CACHE or sig is None:
+        return
+    try:
+        CROP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        f = _crop_cache_path(ms_id, image, box)
+        tmp = f.with_name(f.name + f".{os.getpid()}.tmp")
+        with open(tmp, "wb") as fp:
+            pickle.dump({"sig": sig, "names": names, "grays": grays, "written": written}, fp,
+                        protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, f)
+    except Exception:
+        pass
+
+
+def _line_files_ok(lines_dir, names, written):
+    """True when lines_dir already holds exactly the line PNGs recorded by the crop cache (stat matched)."""
+    if not written:
+        return False
+    for n in names:
+        p = lines_dir / n
+        rec = written.get(str(p))
+        if rec is None:
+            return False
+        try:
+            st = p.stat()
+        except OSError:
+            return False
+        if (st.st_size, st.st_mtime_ns) != tuple(rec):
+            return False
+    return True
+
+
+def _cut_crop(page, base, above, below):
+    """Cut one row from the RGB page and the grey array the recogniser's to_tensor makes of its RGB crop."""
+    from .linecut import cut_line
+    rgb = cut_line(page, base, above, below)
+    gray = np.asarray(Image.fromarray(rgb).convert("L"))
+    return rgb, gray
+
+
+def _save_png_crop(path, crop):
+    crop.save(path, format="PNG", compress_level=PNG_COMPRESS_LEVEL)
+
+
+def _decode_logits(logits, chars, lm=None):
+    """-> (text, confidence in %) from one line's logits (T, C), greedy or with the language model."""
     if lm is not None:
         from . import lm as L
         text, conf, _ = L.decode(logits.numpy(), chars, lm)
@@ -65,10 +218,48 @@ def read_line(net, chars, crop, lm=None):
     return "".join(out), 100 * (sum(conf) / len(conf) if conf else 0.0)
 
 
+def read_line(net, chars, crop, lm=None):
+    """-> (text, confidence in %): greedy, or with the language model (msocr/lm.py) when one is given"""
+    x = to_tensor(crop)[None, None]
+    dev = next(net.parameters()).device
+    if dev.type != "cpu":
+        x = x.to(dev)
+    with torch.no_grad():
+        logits = net(x)[0].cpu()
+    return _decode_logits(logits, chars, lm)
+
+
+def read_lines(net, chars, crops, lm=None):
+    """Read several line crops in one batched forward pass, as read_line does one at a time.
+    -> [(text, confidence in %)] in the same order. Same lines read the same as alone (forward_batch)."""
+    if not crops:
+        return []
+    if len(crops) == 1:
+        return [read_line(net, chars, crops[0], lm)]
+    tensors = [to_tensor(c) for c in crops]
+    widths = [t.shape[1] for t in tensors]
+    wmax = max(widths)
+    h = tensors[0].shape[0]
+    batch = torch.zeros(len(tensors), 1, h, wmax, dtype=tensors[0].dtype)
+    for k, t in enumerate(tensors):
+        batch[k, 0, :, :t.shape[1]] = t
+    dev = next(net.parameters()).device
+    if dev.type != "cpu":
+        batch = batch.to(dev)
+    with torch.no_grad():
+        logits, lens = forward_batch(net, batch, widths)
+    return [_decode_logits(logits[i, :lens[i]].cpu(), chars, lm) for i in range(len(crops))]
+
+
 def page_rows(ms_id, image):
     """The row finder's full result for a page: (rows, block, pitch, size, note, warning or None).
     Rows are lists of detection dicts as find_rows builds them (a row may carry "filled" or
-    "blank_after"); predict and show build on this."""
+    "blank_after"); predict and show build on this. Cached per page while the segmentation and
+    image are unchanged (set MSOCR_ROW_CACHE=0 to force the finder every time)."""
+    sig = _row_cache_signature(ms_id, image)
+    cached = _page_rows_cached(ms_id, image, sig)
+    if cached is not None:
+        return cached
     d = ms_dir(ms_id)
     seg = json.load(open(d / SEG / (image.rsplit(".", 1)[0] + ".json")))
     with Image.open(MANUSCRIPTS[ms_id]["images"] / image) as im:
@@ -77,7 +268,9 @@ def page_rows(ms_id, image):
     keep_edges = bool(MANUSCRIPTS[ms_id].get("keep_edge_rows", False))
     rows, block, pitch, note = find_rows(seg, size[0], gray, commentary=not keep_edges)
     if not rows:
-        return [], block, pitch, size, note, "no text rows found"
+        result = ([], block, pitch, size, note, "no text rows found")
+        _save_page_rows(ms_id, image, sig, result)
+        return result
     if len(rows) >= 3:
         rows, edge_note = fill_edge_rows(rows, block, pitch, gray, commentary=not keep_edges)
         if edge_note:
@@ -89,7 +282,9 @@ def page_rows(ms_id, image):
               or "may have been missed" in b]
     if missed:
         warn = (warn + "; " if warn else "") + "; ".join(missed)
-    return rows, block, pitch, size, note, warn
+    result = (rows, block, pitch, size, note, warn)
+    _save_page_rows(ms_id, image, sig, result)
+    return result
 
 
 def rows_for_page(ms_id, image):
@@ -110,20 +305,58 @@ CUTTER = os.environ.get("MSOCR_CUTTER", "own")   # "own": msocr/linecut.py (defa
 
 
 def _read_rows(ms_id, image, size, merged, net, chars, lines_dir, stem, box, lm=None):
-    """Cut the rows (baseline, outline) out of the page and read them. -> [{file, text, conf}]"""
+    """Cut the rows (baseline, outline) out of the page and read them. -> [{file, text, conf}]
+    The page's lines are read together in one batched forward pass (read_lines). Their crops are cut in
+    parallel and kept as grey arrays in data/.cache/crops (MSOCR_CROP_CACHE=0 disables); a later read with
+    the same line images already written skips the page image and PNG encoding altogether."""
     if CUTTER == "own":
-        from .linecut import band_of, cut_line
+        from .linecut import band_of
+        names = [pagetext.image_name(stem, box, li) for li in range(1, len(merged) + 1)]
+        sig = _crop_cache_signature(ms_id, image, box, merged)
+        cached = _load_crop_cache(ms_id, image, box, sig)
+        if cached is not None and cached.get("names") == names:
+            grays = cached["grays"]
+            if lines_dir is None or _line_files_ok(lines_dir, names, cached.get("written")):
+                readings = read_lines(net, chars, [Image.fromarray(g) for g in grays], lm)
+                return [{"file": n, "text": t, "conf": c} for n, (t, c) in zip(names, readings)]
         page = np.asarray(Image.open(MANUSCRIPTS[ms_id]["images"] / image).convert("RGB"))
-        lines = []
-        for li, (base, poly) in enumerate(merged, 1):
-            above, below = band_of(base, poly)
-            crop = Image.fromarray(cut_line(page, base, above, below))
-            name = pagetext.image_name(stem, box, li)
-            if lines_dir:
-                crop.save(lines_dir / name)
-            text, conf = read_line(net, chars, crop, lm)
-            lines.append({"file": name, "text": text, "conf": conf})
-        return lines
+        jobs = [(page, base, *band_of(base, poly)) for base, poly in merged]
+        if len(jobs) <= 1 or IO_THREADS <= 1:
+            cut = [_cut_crop(*j) for j in jobs]
+        else:
+            cut = list(_io_pool().map(lambda j: _cut_crop(*j), jobs))
+        rgbs = [c[0] for c in cut]
+        grays = [c[1] for c in cut]
+        futures, written = [], {}
+        if lines_dir:
+            lines_dir.mkdir(parents=True, exist_ok=True)
+            if IO_THREADS <= 1:
+                for n, rgb in zip(names, rgbs):
+                    _save_png_crop(lines_dir / n, Image.fromarray(rgb))
+                for n in names:
+                    p = lines_dir / n
+                    st = p.stat()
+                    written[str(p)] = (st.st_size, st.st_mtime_ns)
+            else:
+                for n, rgb in zip(names, rgbs):
+                    futures.append((n, _io_pool().submit(_save_png_crop, lines_dir / n, Image.fromarray(rgb))))
+        crops = [Image.fromarray(g) for g in grays]
+        try:
+            readings = read_lines(net, chars, crops, lm)
+        except Exception:
+            for _, fut in futures:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            raise
+        for n, fut in futures:
+            fut.result()
+            p = lines_dir / n
+            st = p.stat()
+            written[str(p)] = (st.st_size, st.st_mtime_ns)
+        _save_crop_cache(ms_id, image, box, sig, names, grays, written)
+        return [{"file": n, "text": t, "conf": c} for n, (t, c) in zip(names, readings)]
     from kraken.lib.segmentation import extract_polygons
     from kraken.lib.xml import XMLPage
     with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-8", delete=False) as f:
@@ -133,14 +366,15 @@ def _read_rows(ms_id, image, size, merged, net, chars, lines_dir, stem, box, lm=
     finally:
         os.unlink(f.name)
     im = Image.open(seg.imagename)
-    lines = []
+    crops, names = [], []
     for li, (crop, _) in enumerate(extract_polygons(im, seg), 1):
         name = pagetext.image_name(stem, box, li)
         if lines_dir:
             crop.save(lines_dir / name)
-        text, conf = read_line(net, chars, crop, lm)
-        lines.append({"file": name, "text": text, "conf": conf})
-    return lines
+        crops.append(crop)
+        names.append(name)
+    return [{"file": n, "text": t, "conf": c}
+            for n, (t, c) in zip(names, read_lines(net, chars, crops, lm))]
 
 
 def read_page(ms_id, image, net, chars, lines_dir=None, lm=None):
@@ -149,9 +383,15 @@ def read_page(ms_id, image, net, chars, lines_dir=None, lm=None):
     With lines_dir the crops are saved there as <page>_NN.png (main text) or <page>_<box>_NN.png,
     replacing those of an earlier read of the page."""
     stem = image.rsplit(".", 1)[0]
-    if lines_dir:
-        for old in lines_dir.glob(f"{stem}_*.png"):   # a re-read may find different rows or blocks
-            old.unlink()
+
+    def finish(boxes, note, warn):
+        if lines_dir:
+            keep = {l["file"] for ls in boxes.values() for l in ls}
+            for old in lines_dir.glob(f"{stem}_*.png"):   # a re-read may find different rows or blocks
+                if old.name not in keep:
+                    old.unlink()
+        return boxes, note, warn
+
     if layout_of(ms_id) in ("tripatha", "panchapatha"):
         blocks, size, note = blocks_for_page(ms_id, image)
         boxes, warns = {}, []
@@ -161,11 +401,11 @@ def read_page(ms_id, image, net, chars, lines_dir=None, lm=None):
             boxes[box] = _read_rows(ms_id, image, size, b["rows"], net, chars, lines_dir, stem, box, lm)
             if b["warn"]:
                 warns.append(f"{box}: {b['warn']}")
-        return boxes, note, ("; ".join(warns) or None) if boxes else "no blocks found"
+        return finish(boxes, note, ("; ".join(warns) or None) if boxes else "no blocks found")
     merged, size, note, warn = rows_for_page(ms_id, image)
     if not merged:
-        return {}, note, warn
-    return {"main": _read_rows(ms_id, image, size, merged, net, chars, lines_dir, stem, "main", lm)}, note, warn
+        return finish({}, note, warn)
+    return finish({"main": _read_rows(ms_id, image, size, merged, net, chars, lines_dir, stem, "main", lm)}, note, warn)
 
 
 def _review_html(ms_id, stem, boxes, warn):
@@ -223,6 +463,7 @@ def predict(ms_id, images, model=DEFAULT_MODEL, verbose=True, write_to_correct=T
     for seg in sorted(set(segs.values())):
         ensure_segmented(ms_id, [i for i in images if segs[i] == seg], seg)
     net, chars, ck = load_model(model)
+    net = net.to(DEVICE)      # MSOCR_DEVICE=mps reads on the GPU
     print(f"[predict] {ms_id}: {len(images)} pages with model {model_label(model, ck)} on its own manuscript; lines from "
           + ", ".join(f"{s} on {sum(1 for v in segs.values() if v == s)}" for s in sorted(set(segs.values())))
           + ("; read with the language model " + ", ".join(f"{l.name} {w:.1f}" for l, w in lm.parts) if lm else "; read greedily, no language model"))
